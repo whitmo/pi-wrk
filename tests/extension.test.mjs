@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createJiti } from 'jiti';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as store from '../src/store.mjs';
@@ -9,7 +9,7 @@ import { parseRequest } from '../src/request.mjs';
 
 const { createExtension } = await createJiti(import.meta.url).import('../extensions/index.ts');
 
-function harness({ startup = () => Promise.resolve(), parser, realStore, outputFailure, readZellijTab, zellijSessionName, zellijPaneId, collectFileMessages, initialBranch, sharedJobs, cleanupAt7Workspace, admissionFailure, delayTranscript = false, peerRegister, ownerFactory, inboxAddress } = {}) {
+function harness({ startup = () => Promise.resolve(), parser, projectRoot = () => '/project', realStore, outputFailure, readZellijTab, zellijSessionName, zellijPaneId, collectFileMessages, initialBranch, sharedJobs, cleanupAt7Workspace, admissionFailure, delayTranscript = false, peerRegister, ownerFactory, inboxAddress } = {}) {
   const commands = new Map();
   const tools = new Map();
   const events = new Map();
@@ -59,7 +59,7 @@ function harness({ startup = () => Promise.resolve(), parser, realStore, outputF
     touchOwner: (_, id) => ui.push({ touched: id }),
     closeOwner: (_, id) => ui.push({ closed: id }),
     ensureWorker: () => { starts++; return startup(); },
-    projectRoot: () => '/project',
+    projectRoot,
     setInterval: (callback, ms) => {
       const timer = { cleared: false, unref() {} };
       const tick = () => { if (!timer.cleared) callback(); };
@@ -86,6 +86,31 @@ function harness({ startup = () => Promise.resolve(), parser, realStore, outputF
 
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('explicit checkout submits a swarm against the selected worktree, not the enclosing session root', async t => {
+  const selected = mkdtempSync(join(tmpdir(), 'wrk-selected-'));
+  t.after(() => rmSync(selected, { recursive: true, force: true }));
+  mkdirSync(join(selected, '.git'));
+  const canonical = realpathSync(selected);
+  const h = harness({ parser: parseRequest, projectRoot: cwd => cwd === canonical ? canonical : '/project' });
+  await h.event('session_start');
+  await h.command('&', `--cwd ${selected} swarm review`);
+  assert.equal(h.jobs.size, 1);
+  const job = [...h.jobs.values()][0];
+  assert.equal(job.cwd, canonical);
+  assert.equal(job.projectRoot, canonical);
+  assert.equal(job.request.runner, 'swarm');
+  assert.equal(job.request.prompt, 'review');
+  assert.equal(job.request.cwd, undefined);
+});
+
+test('nonexistent explicitly selected checkout fails before admitting work', async () => {
+  const h = harness({ parser: parseRequest });
+  await h.event('session_start');
+  await h.command('&', '--cwd /not-an-existing-worktree swarm review');
+  assert.equal(h.jobs.size, 0);
+  assert.match(h.ui.at(-1).message, /cwd|directory|checkout/i);
+});
 
 test('next turn admits one @@7 job per key; reload and repeat keep it seen', async () => {
   const item = { key: 'file:test:1:question', source: 'file', location: 'test.ts:1', text: 'question?' };

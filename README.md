@@ -33,7 +33,11 @@ settings or reload a running session.
   An agent or shell selector can follow the queue selector.
 - `/& council <prompt>` and `/& swarm <prompt>`: bounded two-child work,
   followed by synthesis. Council children use read-only tools. Swarm requires
-  a clean Git checkout; children commit on separate worktree branches and
+  a clean Git checkout. From a different checkout, explicitly select one with
+  `/& --cwd /absolute/path/to/clean/worktree swarm <prompt>`; `/bg --cwd
+  /absolute/path/to/worktree <prompt>` selects a background agent checkout.
+  Only an existing Git checkout root is accepted; a dirty selected checkout
+  still fails for swarm. Children commit on separate worktree branches and
   one integration worktree combines their commits. The submitting checkout
   stays unchanged. Conflicts and all worktrees are retained for inspection.
   The planner must return exactly two nonempty JSON strings (for example,

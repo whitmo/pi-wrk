@@ -27,6 +27,17 @@ test('routing selectors and leading lifetime flag select distinct jobs', () => {
   assert.deepEqual(parseRequest('fix', { alias: 'wrk' }), expected('router', 'fix'));
 });
 
+test('explicit checkout prefix selects the job directory without changing prompt text', () => {
+  assert.deepEqual(parseRequest('--cwd /tmp/clean-worktree swarm review'),
+    { ...expected('swarm', 'review'), cwd: '/tmp/clean-worktree' });
+  assert.deepEqual(parseRequest('--cwd /tmp/clean-worktree build', { alias: 'bg' }),
+    { ...expected('agent', 'build'), cwd: '/tmp/clean-worktree' });
+  assert.deepEqual(parseRequest('review --cwd /tmp/clean-worktree'),
+    expected('router', 'review --cwd /tmp/clean-worktree'));
+  assert.throws(() => parseRequest('--cwd relative/path swarm review'), /cwd|absolute/i);
+  assert.throws(() => parseRequest('--cwd /tmp/one --cwd /tmp/two swarm review'), /cwd|duplicate/i);
+});
+
 test('extra whitespace between control prefixes does not turn selectors into prompt text', () => {
   assert.deepEqual(parseRequest('--lifetime independent   q:{name: review}   a:{name: ari} investigate'),
     expected('agent', 'investigate', { name: 'ari' }, 'review', 'independent'));

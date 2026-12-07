@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from '@sinclair/typebox';
@@ -22,6 +22,7 @@ type Request = {
   lifetime: 'session' | 'independent';
   handoff: boolean;
   focusMode?: 'context' | 'active' | 'none';
+  cwd?: string;
   condition?: '&&' | '||' | '~&&' | '~||';
 };
 type Snapshot = { entryId: string; prompt: string; sessionId: string };
@@ -351,7 +352,7 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
     try {
       const session = current(ctx);
       if (!session) throw new Error('Session owner unavailable; retry after session start');
-      const request = deps.parseRequest(args, { alias });
+      const { cwd: selectedCwd, ...request } = deps.parseRequest(args, { alias });
       if (model) request.options = { ...request.options, model };
       if (request.runner !== 'shell') request.options = {
         ...request.options,
@@ -370,9 +371,17 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
         handoff = { ready: false, snapshot: { entryId: entry.id, prompt: turn.prompt, sessionId: session.sessionId }, reason: 'Awaiting foreground settlement' };
       }
       const dir = session.dir;
-      const root = deps.projectRoot(ctx.cwd);
+      const sourceRoot = deps.projectRoot(ctx.cwd);
+      let cwd = resolve(ctx.cwd);
+      if (selectedCwd) {
+        try { cwd = realpathSync(selectedCwd); }
+        catch { throw new Error(`selected cwd must be an existing Git checkout root: ${selectedCwd}`); }
+        if (!existsSync(join(cwd, '.git')) || deps.projectRoot(cwd) !== cwd)
+          throw new Error(`selected cwd must be a Git checkout root: ${selectedCwd}`);
+      }
+      const root = selectedCwd ? cwd : sourceRoot;
       const focus = request.runner === 'shell' ? undefined : captureFocus(
-        ctx.sessionManager.getBranch(), root, ctx.cwd, request.focusMode, process.env.PI_WRK_FOCUS_EXTENSION,
+        ctx.sessionManager.getBranch(), sourceRoot, ctx.cwd, request.focusMode, process.env.PI_WRK_FOCUS_EXTENSION,
       );
       if (request.condition && !session.lastRootId) throw new Error('No predecessor root job in this session');
       await deps.ensureWorker(dir);
@@ -380,7 +389,7 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
       const job = admitNamed(dir, {
         request, ownerId: session.ownerId,
         ...(request.condition ? { condition: request.condition, predecessorId: session.lastRootId } : {}),
-        projectRoot: root, cwd: resolve(ctx.cwd), ...(handoff ? { handoff } : {}),
+        projectRoot: root, cwd, ...(handoff ? { handoff } : {}),
         ...(focus ? { focus } : {}),
       });
       session.lastRootId = job.id;
