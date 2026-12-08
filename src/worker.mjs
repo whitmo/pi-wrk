@@ -258,7 +258,7 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
     catch (error) { console.error(`notice for ${job.id} unavailable: ${errorText(error)}`); }
   };
   const settleWorkspace = job => {
-    if (job.workspace?.kind !== 'source' || job.workspace.cleaned) return;
+    if (job.workspace?.kind !== 'source' || typeof job.workspace.cleaned === 'boolean') return;
     try {
       const cleaned = cleanupJobWorkspace(job.workspace);
       const currentJob = store.getJob(storeDir, job.id);
@@ -386,7 +386,7 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       }
       const jobs = store.listWorkerJobs(storeDir);
       for (const job of jobs) {
-        if (terminal.has(job.status)) continue;
+        if (terminal.has(job.status)) { if (!active.has(job.id)) settleWorkspace(job); continue; }
         if (job.request.runner === 'btw') {
           if (job.status === 'queued' || !store.ownerAlive(storeDir, job.ownerId, { leaseMs })) {
             notice(update(job.id, { status: 'failed', error: job.status === 'queued'
@@ -405,7 +405,7 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       for (const job of store.listWorkerJobs(storeDir).filter(j => j.status === 'queued' && j.predecessorId)) {
         const predecessor = store.getJob(storeDir, job.predecessorId);
         if (!terminal.has(predecessor.status) && predecessor.status !== 'uncertain') continue;
-        if (!conditionMatches(job, predecessor)) notice(update(job.id, { status: 'skipped', error: `Condition ${job.condition} not satisfied by predecessor ${predecessor.id} (${predecessor.status}${predecessor.verdict ? `, verdict ${predecessor.verdict}` : ', no semantic verdict'})`, finishedAt: new Date().toISOString() }));
+        if (!conditionMatches(job, predecessor)) { notice(update(job.id, { status: 'skipped', error: `Condition ${job.condition} not satisfied by predecessor ${predecessor.id} (${predecessor.status}${predecessor.verdict ? `, verdict ${predecessor.verdict}` : ', no semantic verdict'})`, finishedAt: new Date().toISOString() })); settleWorkspace(job); }
       }
       // Unknown mutations may still be active. Do not launch even unrelated work until resolved.
       if (store.listWorkerJobs(storeDir).some(j => j.status === 'uncertain')) { await delay(pollMs); continue; }

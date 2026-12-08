@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, existsSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createAt7Workspace, cleanupAt7Workspace, createJobWorkspace, cleanupJobWorkspace, createSwarmWorkspaces, integrateSwarm } from '../src/workspaces.mjs';
+import { createAt7Workspace, cleanupAt7Workspace, createJobWorkspace, cleanupJobWorkspace, createSwarmWorkspaces, integrateSwarm, cleanupSwarmWorkspaces } from '../src/workspaces.mjs';
 
 const git = (cwd, ...args) => {
   const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
@@ -153,4 +153,69 @@ test('source workspace cleanup keeps committed results and refuses dirty worktre
   writeFileSync(join(dirty.projectRoot, 'uncommitted.txt'), 'keep');
   assert.equal(cleanupJobWorkspace(dirty), false);
   assert.equal(readFileSync(join(dirty.projectRoot, 'uncommitted.txt'), 'utf8'), 'keep');
+});
+
+test('cleanup retains ignored outputs inside job-owned worktree', t => {
+  const root = repo(t);
+  writeFileSync(join(root, '.gitignore'), 'build/\n'); git(root, 'add', '.gitignore'); git(root, 'commit', '-qm', 'ignore outputs');
+  const space = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  mkdirSync(join(space.projectRoot, 'build'));
+  writeFileSync(join(space.projectRoot, 'build', 'output'), 'do not delete');
+  assert.equal(cleanupJobWorkspace(space), false);
+  assert.equal(readFileSync(join(space.projectRoot, 'build', 'output'), 'utf8'), 'do not delete');
+});
+
+test('cleanup can finish after a crash between worktree removal and job update', t => {
+  const root = repo(t);
+  const space = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  git(root, 'worktree', 'remove', '--', space.projectRoot);
+  assert.equal(cleanupJobWorkspace(space), true);
+  assert.equal(git(root, 'branch', '--list', space.branch), '');
+});
+
+test('swarm children from a disposable source live outside that source and clean safely', t => {
+  const root = repo(t);
+  const source = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  const spaces = createSwarmWorkspaces({ projectRoot: source.projectRoot, cwd: source.cwd });
+  for (const worktree of [spaces.integration, ...spaces.children]) {
+    assert.equal(worktree.projectRoot.startsWith(`${source.projectRoot}/`), false);
+    assert.ok(worktree.projectRoot.startsWith(join(realpathSync(root), '.agents', 'worktrees')));
+  }
+  for (const [n, child] of spaces.children.entries()) commit(child, `part${n}.txt`, `part${n}`);
+  integrateSwarm(spaces);
+  const retained = cleanupSwarmWorkspaces(spaces);
+  assert.deepEqual(retained, []);
+  assert.equal(cleanupJobWorkspace(source), true);
+});
+
+test('source cleanup refuses registered nested worktrees even if ignored', t => {
+  const root = repo(t);
+  const source = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  const nested = join(source.projectRoot, '.agents', 'worktrees', 'wrk-child-nested');
+  mkdirSync(join(source.projectRoot, '.agents', 'worktrees'), { recursive: true });
+  git(source.projectRoot, 'worktree', 'add', '-qb', 'wrk/child-nested', nested);
+  writeFileSync(join(nested, 'uncommitted'), 'must survive');
+  assert.equal(cleanupJobWorkspace(source), false);
+  assert.equal(readFileSync(join(nested, 'uncommitted'), 'utf8'), 'must survive');
+});
+
+test('cleanup safely handles swarm worktrees nested by older launcher', t => {
+  const root = repo(t);
+  const source = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  const base = git(root, 'rev-parse', 'HEAD');
+  const create = (role, suffix) => {
+    const branch = `wrk/${role}-${suffix}`;
+    const path = join(source.projectRoot, '.agents', 'worktrees', `wrk-${role}-${suffix}`);
+    mkdirSync(join(source.projectRoot, '.agents', 'worktrees'), { recursive: true });
+    git(source.projectRoot, 'worktree', 'add', '-b', branch, path, base);
+    return { projectRoot: path, cwd: path, branch };
+  };
+  const spaces = { base, integration: create('integration', '00000000-0000-4000-8000-000000000001'), children: [
+    create('child', '00000000-0000-4000-8000-000000000002'), create('child', '00000000-0000-4000-8000-000000000003'),
+  ] };
+  assert.equal(cleanupJobWorkspace(source), false);
+  for (const [n, child] of spaces.children.entries()) commit(child, `part${n}.txt`, `part${n}`);
+  integrateSwarm(spaces);
+  assert.deepEqual(cleanupSwarmWorkspaces(spaces), []);
+  assert.equal(cleanupJobWorkspace(source), true);
 });

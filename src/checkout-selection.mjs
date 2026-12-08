@@ -28,8 +28,15 @@ function focusRepo(focus) {
   for (const ref of refs) {
     if (/^[a-z][a-z0-9+.-]*:/i.test(ref)) continue;
     const path = isAbsolute(ref) ? ref : resolve(focus.sourceRoot, ref);
-    if (!isAbsolute(ref) && relative(focus.sourceRoot, path).startsWith('..' + sep)) continue;
+    if (!isAbsolute(ref)) {
+      const rel = relative(focus.sourceRoot, path);
+      if (rel === '..' || rel.startsWith('..' + sep)) continue;
+    }
     if (!existsSync(path)) continue;
+    if (!isAbsolute(ref)) {
+      const rel = relative(realpathSync(focus.sourceRoot), realpathSync(path));
+      if (rel === '..' || rel.startsWith('..' + sep)) continue;
+    }
     const root = checkout(statSync(path).isDirectory() ? path : dirname(path));
     if (root) roots.add(root);
   }

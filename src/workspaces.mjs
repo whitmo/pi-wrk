@@ -35,7 +35,7 @@ export function cleanupAt7Workspace(projectRoot, workspace, baseCommit = git(pro
   if (git(root, ['rev-parse', '--show-toplevel']) !== root ||
       !git(root, ['worktree', 'list', '--porcelain']).split('\n').includes(`worktree ${path}`))
     throw new Error('@@7 cleanup refused a foreign worktree');
-  if (git(path, ['status', '--porcelain'])) return false;
+  if (git(path, ['status', '--porcelain', '--ignored'])) return false;
   const branch = git(path, ['branch', '--show-current']);
   const unchanged = git(path, ['rev-parse', 'HEAD']) === baseCommit;
   git(root, ['worktree', 'remove', '--', path]);
@@ -66,14 +66,26 @@ export function cleanupJobWorkspace(space) {
   if (space?.kind !== 'source' || typeof space.baseRoot !== 'string' || typeof space.projectRoot !== 'string' ||
       typeof space.branch !== 'string' || typeof space.baseCommit !== 'string') throw new Error('invalid owned workspace');
   const root = realpathSync(space.baseRoot);
-  const path = realpathSync(space.projectRoot);
+  const path = resolve(space.projectRoot);
   if (git(root, ['rev-parse', '--show-toplevel']) !== root ||
       !/^wrk\/source-[a-f0-9-]{36}$/.test(space.branch) ||
       path !== join(root, '.agents', 'worktrees', `wrk-source-${space.branch.slice(11)}`) ||
-      !git(root, ['worktree', 'list', '--porcelain']).split('\n').includes(`worktree ${path}`) ||
+      realpathSync(dirname(path)) !== join(root, '.agents', 'worktrees'))
+    throw new Error('cleanup refused foreign worktree');
+  const listing = git(root, ['worktree', 'list', '--porcelain']).split('\n');
+  if (listing.some(line => line.startsWith(`worktree ${path}${sep}`))) return false;
+  if (!existsSync(path)) {
+    if (listing.includes(`worktree ${path}`)) throw new Error('cleanup refused missing registered worktree');
+    let head;
+    try { head = git(root, ['rev-parse', '--verify', `refs/heads/${space.branch}`]); } catch { /* already removed */ }
+    if (head === space.baseCommit && !listing.includes(`branch refs/heads/${space.branch}`))
+      git(root, ['update-ref', '-d', `refs/heads/${space.branch}`, space.baseCommit]);
+    return true;
+  }
+  if (realpathSync(path) !== path || !listing.includes(`worktree ${path}`) ||
       git(path, ['branch', '--show-current']) !== space.branch)
     throw new Error('cleanup refused foreign or switched worktree');
-  if (git(path, ['status', '--porcelain'])) return false;
+  if (git(path, ['status', '--porcelain', '--ignored'])) return false;
   const unchanged = git(path, ['rev-parse', 'HEAD']) === space.baseCommit;
   git(root, ['worktree', 'remove', '--', path]);
   if (unchanged) git(root, ['update-ref', '-d', `refs/heads/${space.branch}`, space.baseCommit]);
@@ -100,7 +112,10 @@ export function createSwarmWorkspaces(job) {
   mkdirSync(dirname(exclude), { recursive: true });
   if (!existsSync(exclude) || !readFileSync(exclude, 'utf8').split('\n').includes(pattern))
     appendFileSync(exclude, `\n${pattern}\n`);
-  const directory = join(root, '.agents', 'worktrees');
+  // A disposable source may itself be a linked worktree. Keep swarm children
+  // alongside it, never inside it, so source cleanup cannot delete them.
+  const common = resolve(root, git(root, ['rev-parse', '--git-common-dir']), '..');
+  const directory = join(realpathSync(common), '.agents', 'worktrees');
   mkdirSync(directory, { recursive: true });
   const create = role => {
     const id = randomUUID();
@@ -139,15 +154,21 @@ export function cleanupSwarmWorkspaces(spaces) {
   const root = realpathSync(spaces.integration.projectRoot);
   const common = git(root, ['rev-parse', '--git-common-dir']);
   const base = realpathSync(resolve(root, common, '..'));
+  const parent = realpathSync(resolve(root, '..', '..', '..'));
+  const registry = git(base, ['worktree', 'list', '--porcelain']).split('\n');
+  if (parent !== base && (!registry.includes(`worktree ${parent}`) ||
+      git(parent, ['rev-parse', '--show-toplevel']) !== parent ||
+      realpathSync(resolve(parent, git(parent, ['rev-parse', '--git-common-dir']), '..')) !== base))
+    throw new Error('swarm cleanup refused a foreign parent checkout');
   const retained = [];
   for (const [role, workspace] of [...spaces.children.map(child => ['child', child]), ['integration', spaces.integration]]) {
     const path = realpathSync(workspace.projectRoot);
     const match = /^wrk\/(child|integration)-([a-f0-9-]{36})$/.exec(workspace.branch);
-    if (!match || match[1] !== role || path !== join(base, '.agents', 'worktrees', `wrk-${role}-${match[2]}`) ||
+    if (!match || match[1] !== role || path !== join(parent, '.agents', 'worktrees', `wrk-${role}-${match[2]}`) ||
         !git(base, ['worktree', 'list', '--porcelain']).split('\n').includes(`worktree ${path}`) ||
         git(path, ['branch', '--show-current']) !== workspace.branch)
       throw new Error('swarm cleanup refused a foreign or switched worktree');
-    if (git(path, ['status', '--porcelain'])) { retained.push(path); continue; }
+    if (git(path, ['status', '--porcelain', '--ignored'])) { retained.push(path); continue; }
     const unchanged = git(path, ['rev-parse', 'HEAD']) === spaces.base;
     git(base, ['worktree', 'remove', '--', path]);
     if (unchanged) git(base, ['update-ref', '-d', `refs/heads/${workspace.branch}`, spaces.base]);

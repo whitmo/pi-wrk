@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -92,4 +92,26 @@ test('current linked checkout wins over another focus-named worktree in same rep
   const focus = { sourceRoot: root, active: { focus: { id: 'feature-box-ng', refs: ['README'] }, subfocus: null } };
   assert.deepEqual(selectCheckout({ sourceRoot: realpathSync(current), sourceCwd: realpathSync(current), focus, runner: 'swarm' }),
     { projectRoot: realpathSync(current), cwd: realpathSync(current) });
+});
+
+test('focus relative parent ref cannot redirect selection to enclosing Git repo', t => {
+  const parent = fixture(t);
+  const nested = join(parent, 'nested'); mkdirSync(nested);
+  git(nested, 'init', '-q'); git(nested, 'config', 'user.email', 'test@example.com'); git(nested, 'config', 'user.name', 'Test');
+  writeFileSync(join(nested, 'README'), 'nested'); git(nested, 'add', 'README'); git(nested, 'commit', '-qm', 'nested');
+  const focus = { sourceRoot: nested, active: { focus: { id: 'nested', refs: ['..'] }, subfocus: null } };
+  const result = selectCheckout({ sourceRoot: realpathSync(nested), sourceCwd: realpathSync(nested), focus, runner: 'agent' });
+  assert.equal(result.create.root, realpathSync(nested));
+});
+
+test('focus relative symlink outside source cannot redirect checkout', t => {
+  const parent = fixture(t);
+  const nested = join(parent, 'nested'); mkdirSync(nested);
+  git(nested, 'init', '-q'); git(nested, 'config', 'user.email', 'test@example.com'); git(nested, 'config', 'user.name', 'Test');
+  writeFileSync(join(nested, 'README'), 'nested'); git(nested, 'add', 'README'); git(nested, 'commit', '-qm', 'nested');
+  symlinkSync(join(parent, 'README'), join(nested, 'outside-link'));
+  git(nested, 'add', 'outside-link'); git(nested, 'commit', '-qm', 'link');
+  const focus = { sourceRoot: nested, active: { focus: { id: 'nested', refs: ['outside-link'] }, subfocus: null } };
+  const result = selectCheckout({ sourceRoot: realpathSync(nested), sourceCwd: realpathSync(nested), focus, runner: 'agent' });
+  assert.equal(result.create.root, realpathSync(nested));
 });

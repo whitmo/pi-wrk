@@ -924,3 +924,35 @@ test('queued cancellation cleans a source worktree without launching the runner'
     assert.equal(f.items.get('cancel-owned').workspace.cleaned, true);
   } finally { await worker.stop(); }
 });
+
+test('skipped conditional job cleans its owned source worktree', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-skipped-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'previous', status: 'failed' }, { id: 'skipped-owned', predecessorId: 'previous', condition: '&&', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => { assert.fail('unsatisfied conditional job launched'); } });
+  try {
+    await until(() => f.items.get('skipped-owned').status === 'skipped');
+    assert.equal(existsSync(space.projectRoot), false);
+    assert.equal(f.items.get('skipped-owned').workspace.cleaned, true);
+  } finally { await worker.stop(); }
+});
+
+test('worker restart reconciles terminal owned worktree left before cleanup', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-restart-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'completed-before-crash', status: 'succeeded', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => { assert.fail('terminal job relaunched'); } });
+  try {
+    await until(() => !existsSync(space.projectRoot));
+    assert.equal(f.items.get('completed-before-crash').status, 'succeeded');
+    assert.equal(f.items.get('completed-before-crash').workspace.cleaned, true);
+  } finally { await worker.stop(); }
+});

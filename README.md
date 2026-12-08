@@ -44,6 +44,8 @@ settings or reload a running session.
   are removed after successful synthesis, with committed branches preserved;
   failed swarms and dirty or conflicted worktrees are retained for inspection.
   Job-owned clean source worktrees are also removed after verified settlement.
+  Ignored outputs count as dirty and are retained. Swarm children are created
+  alongside disposable source worktrees, never inside them.
   The planner must return exactly two nonempty JSON strings (for example,
   `["Assess security", "Assess maintainability"]`), not objects. An invalid
   shape gets one corrective planning call before any children or workspaces;
