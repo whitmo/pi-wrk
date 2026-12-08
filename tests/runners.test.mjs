@@ -169,6 +169,8 @@ test('swarm preserves exact assignments in isolated Git worktrees and integrates
   assert.equal(calls, 2); // one planning call, one synthesis call
   assert.match(result.summary, /integration branch/);
   assert.match(result.summary, /commits: 2/);
+  const listing = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: root, encoding: 'utf8' });
+  assert.equal(listing.stdout.match(/^worktree /gm)?.length, 1);
   assert.equal(readFileSync(join(root, '.gitignore'), 'utf8'), '.agents/\n');
 });
 

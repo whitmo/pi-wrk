@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { runWorker, ensureWorker } from '../src/worker.mjs';
 import { createRunners } from '../src/runners.mjs';
+import { createJobWorkspace } from '../src/workspaces.mjs';
 
 function fixture(jobs) {
   const items = new Map(jobs.map(j => [j.id, { status: 'queued', ownerId: 'owner', cwd: process.cwd(), projectRoot: process.cwd(), ...j, request: { runner: 'agent', prompt: j.id, lifetime: j.lifetime ?? 'independent', ...j.request } }]));
@@ -868,5 +869,58 @@ test('detached worker gives each routed child a different name and carries it in
     assert.match(seen[0].name, /^[a-z]+\.[a-z]+\.[0-9]$/);
     assert.notEqual(seen[0].name, seen[1].name);
     assert.equal(seen[0].request.options.name, undefined);
+  } finally { await worker.stop(); }
+});
+
+test('worker removes owned clean source worktree on success and retains result branch', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-worker-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'owned', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => {
+    const result = spawnSync('git', ['-C', space.projectRoot, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'result']);
+    assert.equal(result.status, 0);
+    return { summary: 'done' };
+  } });
+  try {
+    await until(() => !existsSync(space.projectRoot));
+    assert.equal(f.items.get('owned').status, 'succeeded');
+    assert.equal(git('branch', '--list', space.branch).includes('source-'), true);
+  } finally { await worker.stop(); }
+});
+
+test('worker retains and reports a dirty source worktree instead of deleting it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-dirty-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'dirty-owned', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => { writeFileSync(join(space.projectRoot, 'dirty.txt'), 'keep'); return { summary: 'done' }; } });
+  try {
+    await until(() => f.items.get('dirty-owned').workspace?.cleaned === false);
+    assert.equal(readFileSync(join(space.projectRoot, 'dirty.txt'), 'utf8'), 'keep');
+    assert.match(f.items.get('dirty-owned').summary, /retained dirty source worktree/);
+    assert.match(f.items.get('dirty-owned').summary, /wrk-source-/);
+  } finally { await worker.stop(); }
+});
+
+test('queued cancellation cleans a source worktree without launching the runner', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-cancel-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'cancel-owned', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd, lifetime: 'session' }]);
+  f.store.ownerAlive = () => false;
+  const worker = await running(f, { agent: async () => { assert.fail('cancelled job launched'); } });
+  try {
+    await until(() => f.items.get('cancel-owned').status === 'cancelled' && !existsSync(space.projectRoot));
+    assert.equal(f.items.get('cancel-owned').workspace.cleaned, true);
   } finally { await worker.stop(); }
 });

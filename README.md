@@ -33,13 +33,17 @@ settings or reload a running session.
   An agent or shell selector can follow the queue selector.
 - `/& council <prompt>` and `/& swarm <prompt>`: bounded two-child work,
   followed by synthesis. Council children use read-only tools. Swarm requires
-  a clean Git checkout. From a different checkout, explicitly select one with
-  `/& --cwd /absolute/path/to/clean/worktree swarm <prompt>`; `/bg --cwd
-  /absolute/path/to/worktree <prompt>` selects a background agent checkout.
-  Only an existing Git checkout root is accepted; a dirty selected checkout
-  still fails for swarm. Children commit on separate worktree branches and
-  one integration worktree combines their commits. The submitting checkout
-  stays unchanged. Conflicts and all worktrees are retained for inspection.
+  a clean Git checkout. Without `--cwd`, the launcher uses a unique clean
+  worktree matching the active focus, or creates a job-owned one from a clear
+  Git HEAD. When multiple checkouts fit or the source is dirty, it asks before
+  omitting uncommitted changes. `/& --cwd /absolute/path/to/worktree swarm
+  <prompt>` and `/bg --cwd /absolute/path/to/worktree <prompt>` remain explicit
+  overrides; a dirty selected checkout still fails for swarm. Children commit
+  on separate worktree branches and an integration branch combines their
+  commits. The submitting checkout stays unchanged. Clean generated worktrees
+  are removed after successful synthesis, with committed branches preserved;
+  failed swarms and dirty or conflicted worktrees are retained for inspection.
+  Job-owned clean source worktrees are also removed after verified settlement.
   The planner must return exactly two nonempty JSON strings (for example,
   `["Assess security", "Assess maintainability"]`), not objects. An invalid
   shape gets one corrective planning call before any children or workspaces;

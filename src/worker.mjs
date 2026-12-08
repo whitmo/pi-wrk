@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createPipeBroker } from './file-in.mjs';
 import { createRunners } from './runners.mjs';
 import { admitNamedJob, loadNameWords } from './names.mjs';
-import { createSwarmWorkspaces } from './workspaces.mjs';
+import { createSwarmWorkspaces, cleanupJobWorkspace } from './workspaces.mjs';
 import YAML from 'yaml';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'skipped']);
@@ -257,7 +257,23 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       message: `${job.name ? `${job.name} ` : ''}${job.id}: ${job.status}${job.summary ? ` — ${job.summary}` : ''}${job.error ? `: ${job.error}` : ''}`, kind: job.status }); }
     catch (error) { console.error(`notice for ${job.id} unavailable: ${errorText(error)}`); }
   };
-  const cancel = (job, status = 'cancelled') => notice(update(job.id, { status, finishedAt: new Date().toISOString() }));
+  const settleWorkspace = job => {
+    if (job.workspace?.kind !== 'source' || job.workspace.cleaned) return;
+    try {
+      const cleaned = cleanupJobWorkspace(job.workspace);
+      const currentJob = store.getJob(storeDir, job.id);
+      const note = `retained dirty source worktree at ${job.workspace.projectRoot}`;
+      const settled = update(job.id, { workspace: { ...job.workspace, cleaned },
+        ...(!cleaned ? { summary: [currentJob.summary, note].filter(Boolean).join('; ') } : {}) });
+      if (!cleaned) {
+        store.appendJobOutput(storeDir, job.id, `\n${note}\n`);
+        notice(settled);
+      }
+    } catch (error) {
+      console.error(`source worktree ${job.workspace.projectRoot} retained: ${errorText(error)}`);
+    }
+  };
+  const cancel = (job, status = 'cancelled') => { notice(update(job.id, { status, finishedAt: new Date().toISOString() })); settleWorkspace(job); };
   function launch(job) {
     const startStatus = job.request.runner === 'router' ? 'routing' : 'running';
     job = injectedStore ? store.claimQueuedJob(storeDir, job.id, { leaseMs, startStatus })
@@ -316,7 +332,10 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       } catch (error) {
         const status = controller.signal.aborted ? (defaultRunners ? 'uncertain' : 'cancelled') : error?.uncertain ? 'uncertain' : 'failed';
         notice(update(job.id, { status, error: status === 'uncertain' ? `${errorText(error)}; ${controller.signal.aborted ? 'descendant termination unverified; ' : ''}operator resolution required` : errorText(error), finishedAt: new Date().toISOString() }));
-      } finally { active.delete(job.id); }
+      } finally {
+        if (store.getJob(storeDir, job.id).status !== 'uncertain') settleWorkspace(job);
+        active.delete(job.id);
+      }
     })();
     promises.add(work);
     work.then(() => promises.delete(work), error => {

@@ -9,7 +9,7 @@ import { parseRequest } from '../src/request.mjs';
 
 const { createExtension } = await createJiti(import.meta.url).import('../extensions/index.ts');
 
-function harness({ startup = () => Promise.resolve(), parser, projectRoot = () => '/project', realStore, outputFailure, readZellijTab, zellijSessionName, zellijPaneId, collectFileMessages, initialBranch, sharedJobs, cleanupAt7Workspace, admissionFailure, delayTranscript = false, peerRegister, ownerFactory, inboxAddress } = {}) {
+function harness({ startup = () => Promise.resolve(), parser, projectRoot = () => '/project', realStore, outputFailure, readZellijTab, zellijSessionName, zellijPaneId, collectFileMessages, initialBranch, sharedJobs, cleanupAt7Workspace, admissionFailure, delayTranscript = false, peerRegister, ownerFactory, inboxAddress, selectCheckout, pick, createJobWorkspace, cleanupJobWorkspace } = {}) {
   const commands = new Map();
   const tools = new Map();
   const events = new Map();
@@ -30,7 +30,7 @@ function harness({ startup = () => Promise.resolve(), parser, projectRoot = () =
   const branch = initialBranch ?? [{ id: 'prompt-1', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'Unfinished request' }] } }];
   const ctx = {
     cwd: '/project', mode: 'tui', hasUI: true,
-    ui: { notify: (message, type) => ui.push({ message, type }), setStatus: (key, value) => ui.push({ key, value }) },
+    ui: { notify: (message, type) => ui.push({ message, type }), setStatus: (key, value) => ui.push({ key, value }), select: async (question, choices) => { ui.push({ question, choices }); return pick; } },
     sessionManager: { getSessionId: () => owner, getBranch: () => branch },
     isIdle: () => !busy, get signal() { return busy ? new AbortController().signal : undefined; },
     abort: () => { aborted++; },
@@ -59,7 +59,7 @@ function harness({ startup = () => Promise.resolve(), parser, projectRoot = () =
     touchOwner: (_, id) => ui.push({ touched: id }),
     closeOwner: (_, id) => ui.push({ closed: id }),
     ensureWorker: () => { starts++; return startup(); },
-    projectRoot,
+    projectRoot, selectCheckout, createJobWorkspace, cleanupJobWorkspace,
     setInterval: (callback, ms) => {
       const timer = { cleared: false, unref() {} };
       const tick = () => { if (!timer.cleared) callback(); };
@@ -1203,4 +1203,52 @@ test('first resolved recipient remains pinned if publication fails before ACK', 
   await h.event('session_start');
   await h.event('before_agent_start', { prompt: 'name reused' });
   assert.equal(sent, 1, 'never attempt publication to a replacement name holder');
+});
+
+test('automatic selection submits against the focus worktree without --cwd', async () => {
+  const h = harness({ selectCheckout: () => ({ projectRoot: '/feature-box', cwd: '/feature-box' }) });
+  await h.event('session_start');
+  await h.command('&', 'swarm review');
+  assert.equal([...h.jobs.values()][0].projectRoot, '/feature-box');
+});
+
+test('ambiguous checkout asks the user before admitting a job', async () => {
+  const h = harness({ selectCheckout: () => ({ question: 'Choose checkout?', choices: [
+    { label: 'one', projectRoot: '/one', cwd: '/one' },
+    { label: 'two', projectRoot: '/two', cwd: '/two' },
+  ] }), pick: 'two' });
+  await h.event('session_start');
+  await h.command('&', 'swarm review');
+  assert.equal(h.ui.some(item => item.question === 'Choose checkout?'), true);
+  assert.equal([...h.jobs.values()][0].projectRoot, '/two');
+});
+
+test('fallback creates a job-owned worktree and records ownership atomically', async () => {
+  const space = { kind: 'source', projectRoot: '/new', cwd: '/new', branch: 'wrk/source-new', baseRoot: '/repo', baseCommit: 'abc' };
+  const h = harness({ selectCheckout: () => ({ create: { root: '/repo', baseCommit: 'abc' } }), createJobWorkspace: () => space });
+  await h.event('session_start');
+  await h.command('bg', 'do work');
+  const job = [...h.jobs.values()][0];
+  assert.equal(job.cwd, '/new');
+  assert.deepEqual(job.workspace, space);
+});
+
+test('failed admission cleans a newly created source worktree', async () => {
+  const cleaned = [];
+  const space = { kind: 'source', projectRoot: '/new', cwd: '/new', branch: 'wrk/source-new', baseRoot: '/repo', baseCommit: 'abc' };
+  const h = harness({ selectCheckout: () => ({ create: { root: '/repo', baseCommit: 'abc' } }), createJobWorkspace: () => space,
+    cleanupJobWorkspace: value => cleaned.push(value), admissionFailure: 'admission refused' });
+  await h.event('session_start');
+  await h.command('bg', 'do work');
+  assert.deepEqual(cleaned, [space]);
+  assert.equal(h.jobs.size, 0);
+});
+
+test('job status exposes retained source worktree for operator recovery', async () => {
+  const h = harness();
+  await h.event('session_start');
+  h.jobs.set('job-owned', { id: 'job-owned', ownerId: 'owner-session-1', status: 'uncertain', request: { runner: 'agent' },
+    workspace: { kind: 'source', projectRoot: '/repo/.agents/worktrees/wrk-source-abc', cleaned: false } });
+  await h.command('wrk', 'status job-owned');
+  assert.match(h.ui.at(-1).message, /source worktree \/repo\/\.agents\/worktrees\/wrk-source-abc/);
 });

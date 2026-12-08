@@ -154,7 +154,7 @@ export function storePath(projectRoot) {
   return join(resolve(projectRoot), '.agents', 'wrk');
 }
 
-export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, handoff, parentId, focus, predecessorId, condition, name, initialStatus = 'queued' } = {}) {
+export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, handoff, parentId, focus, predecessorId, condition, workspace, name, initialStatus = 'queued' } = {}) {
   ownerId(owner);
   if (name !== undefined && (typeof name !== 'string' || !NAME.test(name))) throw new Error('invalid work-item name');
   const parent = parentId !== undefined ? existingJob(storeDir, jobId(parentId)) : undefined;
@@ -172,6 +172,7 @@ export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, 
       typeof request.prompt !== 'string' || !['session', 'independent'].includes(request.lifetime))
     throw new Error('invalid request');
   if (handoff !== undefined) safeData(handoff);
+  if (workspace !== undefined) safeData(workspace);
   if (initialStatus !== 'queued' && !(initialStatus === 'running' && request.runner === 'btw' && condition === undefined)) {
     throw new Error('invalid initial status for runner');
   }
@@ -193,6 +194,7 @@ export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, 
       status: initialStatus, createdAt: now, admittedAtNs: process.hrtime.bigint().toString(), updatedAt: now };
     if (name !== undefined) job.name = name;
     if (focus !== undefined) job.focus = focus;
+    if (workspace !== undefined) job.workspace = workspace;
     if (handoff !== undefined) job.handoff = handoff;
     if (parentId !== undefined) job.parentId = parentId;
     if (condition !== undefined) { job.condition = condition; job.predecessorId = predecessorId; }

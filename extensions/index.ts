@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from '@sinclair/typebox';
 import { captureFocus } from '../src/focus.mjs';
+import { selectCheckout } from '../src/checkout-selection.mjs';
 import { parseInput } from '../src/input-syntax.mjs';
 import { generateName, loadNameWords } from '../src/names.mjs';
 import { readTab, readTabScreen } from '../src/zellij-watch.mjs';
@@ -39,6 +40,7 @@ type Job = {
   predecessorId?: string;
   condition?: Request['condition'];
   verdict?: 'success' | 'failure';
+  workspace?: { kind: string; projectRoot: string; cwd: string; branch: string; baseRoot: string; baseCommit: string; cleaned?: boolean };
 };
 type Session = {
   getSessionId(): string;
@@ -46,7 +48,7 @@ type Session = {
 };
 type Context = {
   cwd: string;
-  ui: { notify(message: string, type?: 'info' | 'warning' | 'error'): void; setStatus(key: string, value: string | undefined): void };
+  ui: { notify(message: string, type?: 'info' | 'warning' | 'error'): void; setStatus(key: string, value: string | undefined): void; select(question: string, choices: string[]): Promise<string | undefined> };
   sessionManager: Session;
   isIdle(): boolean;
   abort(): void;
@@ -59,7 +61,7 @@ type Pi = Pick<ExtensionAPI, 'registerCommand' | 'registerTool' | 'on' | 'events
 type Dependencies = {
   parseRequest(text: string, options: { alias: string }): Request;
   storePath(root: string): string;
-  admitJob(dir: string, input: { request: Request; ownerId: string; projectRoot: string; cwd: string; handoff?: Job['handoff']; focus?: unknown; initialStatus?: 'running'; predecessorId?: string; condition?: Request['condition']; name?: string }): Job;
+  admitJob(dir: string, input: { request: Request; ownerId: string; projectRoot: string; cwd: string; handoff?: Job['handoff']; workspace?: Job['workspace']; focus?: unknown; initialStatus?: 'running'; predecessorId?: string; condition?: Request['condition']; name?: string }): Job;
   listJobs(dir: string): Job[];
   listQueues?(dir: string): Array<{ name: string }>;
   getJob(dir: string, id: string): Job;
@@ -74,6 +76,9 @@ type Dependencies = {
   closeOwner(dir: string, ownerId: string): void;
   ensureWorker(dir: string): Promise<void>;
   projectRoot(cwd: string): string;
+  selectCheckout?(input: { sourceRoot: string; sourceCwd: string; focus?: unknown; runner: string }): { projectRoot?: string; cwd?: string; create?: { root: string; baseCommit: string }; question?: string; choices?: Array<{ label: string; projectRoot?: string; cwd?: string; create?: { root: string; baseCommit: string } }> };
+  createJobWorkspace?(root: string, baseCommit: string): NonNullable<Job['workspace']>;
+  cleanupJobWorkspace?(workspace: NonNullable<Job['workspace']>): boolean;
   setInterval(callback: () => void, ms: number): ReturnType<typeof setInterval>;
   clearInterval(handle: ReturnType<typeof setInterval>): void;
   newOwnerId(): string;
@@ -349,6 +354,7 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
     }
   }
   async function submit(alias: string, args: string, ctx: Context, model?: string): Promise<{ job?: Job; error?: string }> {
+    let createdWorkspace: Job['workspace'];
     try {
       const session = current(ctx);
       if (!session) throw new Error('Session owner unavailable; retry after session start');
@@ -379,10 +385,28 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
         if (!existsSync(join(cwd, '.git')) || deps.projectRoot(cwd) !== cwd)
           throw new Error(`selected cwd must be a Git checkout root: ${selectedCwd}`);
       }
-      const root = selectedCwd ? cwd : sourceRoot;
+      let root = selectedCwd ? cwd : sourceRoot;
       const focus = request.runner === 'shell' ? undefined : captureFocus(
         ctx.sessionManager.getBranch(), sourceRoot, ctx.cwd, request.focusMode, process.env.PI_WRK_FOCUS_EXTENSION,
       );
+      if (!selectedCwd && request.runner !== 'shell' && deps.selectCheckout) {
+        let selection = deps.selectCheckout({ sourceRoot, sourceCwd: ctx.cwd, focus, runner: request.runner });
+        if (selection.question) {
+          const choices = selection.choices ?? [];
+          if (!choices.length) throw new Error(selection.question);
+          const label = await ctx.ui.select(selection.question, [...choices.map(choice => choice.label), 'Cancel']);
+          if (!label || label === 'Cancel') throw new Error('Checkout selection cancelled');
+          const chosen = choices.find(choice => choice.label === label);
+          if (!chosen) throw new Error('Invalid checkout selection');
+          selection = chosen;
+        }
+        if (selection.create) {
+          if (!deps.createJobWorkspace) throw new Error('Worktree creation unavailable');
+          createdWorkspace = deps.createJobWorkspace(selection.create.root, selection.create.baseCommit);
+          root = createdWorkspace.projectRoot;
+          cwd = createdWorkspace.cwd;
+        } else if (selection.projectRoot && selection.cwd) { root = selection.projectRoot; cwd = selection.cwd; }
+      }
       if (request.condition && !session.lastRootId) throw new Error('No predecessor root job in this session');
       await deps.ensureWorker(dir);
       if (current(ctx) !== session) throw new Error('Session changed while starting worker; retry submission');
@@ -390,8 +414,10 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
         request, ownerId: session.ownerId,
         ...(request.condition ? { condition: request.condition, predecessorId: session.lastRootId } : {}),
         projectRoot: root, cwd, ...(handoff ? { handoff } : {}),
+        ...(createdWorkspace ? { workspace: createdWorkspace } : {}),
         ...(focus ? { focus } : {}),
       });
+      createdWorkspace = undefined;
       session.lastRootId = job.id;
       if (handoff) {
         pending = { jobId: job.id, dir, ownerId: session.ownerId, ctx, snapshot: handoff.snapshot, toolSeen: false };
@@ -400,7 +426,11 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
       notify(ctx, `${display(job)} queued (${request.lifetime})${handoff ? '; handoff awaiting settlement' : ''}`);
       return { job };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      let message = error instanceof Error ? error.message : String(error);
+      if (createdWorkspace) {
+        try { if (!deps.cleanupJobWorkspace?.(createdWorkspace)) message += `; retained ${createdWorkspace.projectRoot}`; }
+        catch (cleanupError) { message += `; retained ${createdWorkspace.projectRoot}: ${String(cleanupError)}`; }
+      }
       notify(ctx, message, 'error');
       return { error: message };
     }
@@ -458,7 +488,7 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
           notify(ctx, deps.readJobOutput(dir, resolved) || `No output for ${display(job)}`);
         } else {
           const notices = deps.readNotices(dir, job.ownerId).filter((notice) => notice.jobId === resolved).map((notice) => notice.message);
-          notify(ctx, `${display(job)} ${job.status}${job.condition ? `; ${job.condition} after ${job.predecessorId}` : ''}${job.verdict ? `; verdict ${job.verdict}` : ''}${job.handoff && !job.handoff.ready ? `; handoff blocked: ${job.handoff.reason}` : ''}${job.error ? `; ${job.error}` : ''}${notices.length ? `; ${notices.join('; ')}` : ''}`);
+          notify(ctx, `${display(job)} ${job.status}${job.condition ? `; ${job.condition} after ${job.predecessorId}` : ''}${job.verdict ? `; verdict ${job.verdict}` : ''}${job.handoff && !job.handoff.ready ? `; handoff blocked: ${job.handoff.reason}` : ''}${job.error ? `; ${job.error}` : ''}${job.workspace?.kind === 'source' && !job.workspace.cleaned ? `; source worktree ${job.workspace.projectRoot} (${job.status === 'uncertain' || job.finishedAt ? 'retained' : 'active'})` : ''}${notices.length ? `; ${notices.join('; ')}` : ''}`);
         }
         return;
       }
@@ -721,7 +751,7 @@ export default async function extension(pi: ExtensionAPI): Promise<void> {
     readJobOutput: store.readJobOutput, appendJobOutput: store.appendJobOutput, readNotices: store.readNotices,
     writeNotice: store.writeNotice, touchOwner: store.touchOwner,
     closeOwner: store.closeOwner, ensureWorker: worker.ensureWorker,
-    projectRoot, setInterval, clearInterval, newOwnerId: randomUUID,
+    projectRoot, selectCheckout, setInterval, clearInterval, newOwnerId: randomUUID,
     zellijSessionName: () => process.env.ZELLIJ_SESSION_NAME,
     zellijPaneId: () => {
       const id = process.env.ZELLIJ_PANE_ID;
@@ -730,6 +760,8 @@ export default async function extension(pi: ExtensionAPI): Promise<void> {
     readZellijTab: readTab,
     readZellijScreen: readTabScreen,
     collectFileMessages,
+    createJobWorkspace: (root, baseCommit) => workspaces.createJobWorkspace(root, baseCommit),
+    cleanupJobWorkspace: space => workspaces.cleanupJobWorkspace(space),
     createAt7Workspace: (root, cwd) => workspaces.createAt7Workspace(root, cwd),
     cleanupAt7Workspace: (root, path, baseCommit) => workspaces.cleanupAt7Workspace(root, path, baseCommit),
   }, ctx => inbox.address(ctx));

@@ -256,3 +256,12 @@ test('simultaneous admissions cannot claim the same name and UUID-only jobs rema
   assert.equal(results.filter(result => result.status === 'rejected' && result.reason.code === 'EEXIST').length, 11);
   assert.equal(listJobs(dir).length, 2);
 });
+
+test('admission persists source workspace ownership with the job before worker claim', t => {
+  const { root, dir, input } = fixture(t);
+  const workspace = { kind: 'source', projectRoot: join(root, 'worktree'), cwd: join(root, 'worktree'),
+    branch: 'wrk/source-123', baseRoot: root, baseCommit: 'abc' };
+  const job = admitJob(dir, { ...input, request: { ...input.request, lifetime: 'independent' }, workspace });
+  assert.deepEqual(getJob(dir, job.id).workspace, workspace);
+  assert.deepEqual(claimQueuedJob(dir, job.id, { leaseMs: 1000, startStatus: 'running' }).workspace, workspace);
+});

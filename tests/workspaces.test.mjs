@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createAt7Workspace, cleanupAt7Workspace, createSwarmWorkspaces, integrateSwarm } from '../src/workspaces.mjs';
+import { createAt7Workspace, cleanupAt7Workspace, createJobWorkspace, cleanupJobWorkspace, createSwarmWorkspaces, integrateSwarm } from '../src/workspaces.mjs';
 
 const git = (cwd, ...args) => {
   const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
@@ -129,4 +129,28 @@ test('child without commits reports no changes and conflicting commits retain un
   assert.equal(readFileSync(join(root, 'base.txt'), 'utf8'), 'base\n');
   assert.equal(git(root, 'branch', '--show-current'), 'main');
   assert.match(git(other.integration.projectRoot, 'status', '--porcelain'), /^UU base.txt/m);
+});
+
+test('source workspace cleanup deletes idle branch without touching dirty owner', t => {
+  const root = repo(t);
+  writeFileSync(join(root, 'base.txt'), 'dirty owner');
+  const space = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  assert.match(space.projectRoot, /\.agents\/worktrees\/wrk-source-/);
+  assert.equal(cleanupJobWorkspace(space), true);
+  assert.equal(existsSync(space.projectRoot), false);
+  assert.equal(git(root, 'branch', '--list', space.branch), '');
+  assert.equal(readFileSync(join(root, 'base.txt'), 'utf8'), 'dirty owner');
+});
+
+test('source workspace cleanup keeps committed results and refuses dirty worktrees', t => {
+  const root = repo(t);
+  const changed = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  commit(changed, 'result.txt', 'keep commit');
+  const head = git(changed.projectRoot, 'rev-parse', 'HEAD');
+  assert.equal(cleanupJobWorkspace(changed), true);
+  assert.equal(git(root, 'rev-parse', changed.branch), head);
+  const dirty = createJobWorkspace(root, git(root, 'rev-parse', 'HEAD'));
+  writeFileSync(join(dirty.projectRoot, 'uncommitted.txt'), 'keep');
+  assert.equal(cleanupJobWorkspace(dirty), false);
+  assert.equal(readFileSync(join(dirty.projectRoot, 'uncommitted.txt'), 'utf8'), 'keep');
 });

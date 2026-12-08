@@ -44,6 +44,42 @@ export function cleanupAt7Workspace(projectRoot, workspace, baseCommit = git(pro
   return true;
 }
 
+/** A source checkout owned by one job; its branch outlives cleanup if it has commits. */
+export function createJobWorkspace(projectRoot, baseCommit) {
+  const root = realpathSync(projectRoot);
+  if (git(root, ['rev-parse', '--show-toplevel']) !== root) throw new Error('source must be a Git checkout root');
+  if (git(root, ['rev-parse', baseCommit]) !== baseCommit) throw new Error('invalid source commit');
+  const exclude = resolve(root, git(root, ['rev-parse', '--git-path', 'info/exclude']));
+  const pattern = '/.agents/worktrees/wrk-*/';
+  mkdirSync(dirname(exclude), { recursive: true });
+  if (!existsSync(exclude) || !readFileSync(exclude, 'utf8').split('\n').includes(pattern))
+    appendFileSync(exclude, `\n${pattern}\n`);
+  const branch = `wrk/source-${randomUUID()}`;
+  const path = join(root, '.agents', 'worktrees', `wrk-source-${branch.slice(11)}`);
+  mkdirSync(dirname(path), { recursive: true });
+  git(root, ['worktree', 'add', '-b', branch, path, baseCommit]);
+  return { projectRoot: path, cwd: path, branch, baseRoot: root, baseCommit, kind: 'source' };
+}
+
+/** Only remove this job's recognized clean linked worktree; never force. */
+export function cleanupJobWorkspace(space) {
+  if (space?.kind !== 'source' || typeof space.baseRoot !== 'string' || typeof space.projectRoot !== 'string' ||
+      typeof space.branch !== 'string' || typeof space.baseCommit !== 'string') throw new Error('invalid owned workspace');
+  const root = realpathSync(space.baseRoot);
+  const path = realpathSync(space.projectRoot);
+  if (git(root, ['rev-parse', '--show-toplevel']) !== root ||
+      !/^wrk\/source-[a-f0-9-]{36}$/.test(space.branch) ||
+      path !== join(root, '.agents', 'worktrees', `wrk-source-${space.branch.slice(11)}`) ||
+      !git(root, ['worktree', 'list', '--porcelain']).split('\n').includes(`worktree ${path}`) ||
+      git(path, ['branch', '--show-current']) !== space.branch)
+    throw new Error('cleanup refused foreign or switched worktree');
+  if (git(path, ['status', '--porcelain'])) return false;
+  const unchanged = git(path, ['rev-parse', 'HEAD']) === space.baseCommit;
+  git(root, ['worktree', 'remove', '--', path]);
+  if (unchanged) git(root, ['update-ref', '-d', `refs/heads/${space.branch}`, space.baseCommit]);
+  return true;
+}
+
 export function createSwarmWorkspaces(job) {
   if (!isAbsolute(job.projectRoot) || !isAbsolute(job.cwd)) throw new Error('swarm requires absolute checkout paths');
   const root = realpathSync(job.projectRoot);
@@ -96,4 +132,25 @@ export function integrateSwarm(workspaces) {
     }
   }
   return `integration branch ${integration.branch} at ${integration.projectRoot}; commits: ${count}; children: ${children.map(child => `${child.branch} at ${child.projectRoot}`).join(', ')}`;
+}
+
+/** Remove clean swarm worktrees after successful synthesis; preserve every commit branch. */
+export function cleanupSwarmWorkspaces(spaces) {
+  const root = realpathSync(spaces.integration.projectRoot);
+  const common = git(root, ['rev-parse', '--git-common-dir']);
+  const base = realpathSync(resolve(root, common, '..'));
+  const retained = [];
+  for (const [role, workspace] of [...spaces.children.map(child => ['child', child]), ['integration', spaces.integration]]) {
+    const path = realpathSync(workspace.projectRoot);
+    const match = /^wrk\/(child|integration)-([a-f0-9-]{36})$/.exec(workspace.branch);
+    if (!match || match[1] !== role || path !== join(base, '.agents', 'worktrees', `wrk-${role}-${match[2]}`) ||
+        !git(base, ['worktree', 'list', '--porcelain']).split('\n').includes(`worktree ${path}`) ||
+        git(path, ['branch', '--show-current']) !== workspace.branch)
+      throw new Error('swarm cleanup refused a foreign or switched worktree');
+    if (git(path, ['status', '--porcelain'])) { retained.push(path); continue; }
+    const unchanged = git(path, ['rev-parse', 'HEAD']) === spaces.base;
+    git(base, ['worktree', 'remove', '--', path]);
+    if (unchanged) git(base, ['update-ref', '-d', `refs/heads/${workspace.branch}`, spaces.base]);
+  }
+  return retained;
 }

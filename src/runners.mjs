@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import YAML from 'yaml';
-import { integrateSwarm } from './workspaces.mjs';
+import { integrateSwarm, cleanupSwarmWorkspaces } from './workspaces.mjs';
 import { formatFocus, normalizeFocus } from './focus.mjs';
 
 const CAP = 1024 * 1024;
@@ -229,7 +229,13 @@ export function createRunners({ piCommand = 'pi', definitions, availableModels, 
     if (failures.length) throw new Error(`${kind} child failed or cancelled: ${failures.join('; ')}${spaces ? `; retained integration ${spaces.integration.branch} at ${spaces.integration.projectRoot}; children ${spaces.children.map(c => `${c.branch} at ${c.projectRoot}`).join(', ')}` : ''}`);
     const report = spaces ? integrateSwarm(spaces) : '';
     const summary = await ask(job, context, `Synthesize these independent ${kind} results. Do not claim unfinished work succeeded.\n${results.map(r => r.summary).join('\n---\n')}\n${report}`);
-    return { summary: `${summary}${report ? `\n${report}` : ''}` };
+    if (spaces) {
+      const retained = cleanupSwarmWorkspaces(spaces);
+      const commits = Number(report.match(/commits: (\d+)/)?.[1] ?? 0);
+      const concise = `${commits ? `integration branch ${spaces.integration.branch}` : 'no integration branch (no changes)'}; commits: ${commits}; retained worktrees: ${retained.join(', ') || 'none'}`;
+      return { summary: `${summary}\n${concise}` };
+    }
+    return { summary };
   }
   return {
     agent,
