@@ -741,7 +741,7 @@ export default async function extension(pi: ExtensionAPI): Promise<void> {
   const [request, store, worker, workspaces] = await Promise.all([
     import('../src/request.mjs'), import('../src/store.mjs'), import('../src/worker.mjs'), import('../src/workspaces.mjs'),
   ]);
-  const inbox = registerFileIn(pi, { projectRoot, storePath: store.storePath, ensureWorker: worker.ensureWorker });
+  const inbox = registerFileIn(pi, { projectRoot, storePath: store.storePath, ensureWorker: worker.ensureFileInWorker });
   createExtension(pi, {
     parseRequest: (text, options) => request.parseRequest(text, options) as Request,
     storePath: store.storePath,

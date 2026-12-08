@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { runWorker, ensureWorker } from '../src/worker.mjs';
+import { runWorker, ensureWorker, ensureFileInWorker } from '../src/worker.mjs';
 import { createRunners } from '../src/runners.mjs';
 import { createJobWorkspace } from '../src/workspaces.mjs';
 
@@ -955,4 +955,71 @@ test('worker restart reconciles terminal owned worktree left before cleanup', as
     assert.equal(f.items.get('completed-before-crash').status, 'succeeded');
     assert.equal(f.items.get('completed-before-crash').workspace.cleaned, true);
   } finally { await worker.stop(); }
+});
+
+test('file-in reuses responsive compatible owner despite a build change', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-file-in-owner-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-compatible-build'));
+    await ensureFileInWorker(dir, { spawnWorker: () => { assert.fail('file-in started a replacement'); } });
+    assert.equal(existsSync(join(dir, 'worker.next.lock')), false);
+  } finally { stop.abort(); await old; }
+});
+
+test('live older replacement is handed off safely without killing an active old job', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-live-older-next-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const job = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
+    request: { runner: 'agent', prompt: 'hold', lifetime: 'independent' } });
+  let release;
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal, runners: {
+    agent: async () => { await new Promise(resolve => { release = resolve; }); return {}; },
+  } });
+  let next;
+  try {
+    await until(() => getJob(dir, job.id).status === 'running');
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-owner-build'));
+    await ensureWorker(dir, { timeoutMs: 4000, spawnWorker: (command, args, options) => {
+      next = spawn(command, args, options); return next;
+    } });
+    const nextLock = join(dir, 'worker.next.lock');
+    const actual = readFileSync(nextLock, 'utf8');
+    writeFileSync(nextLock, actual.replace(/buildId: .*/, 'buildId: older-next-build'));
+    // Simulate a new caller after another code upgrade; existing pending worker
+    // must receive handoff before the caller can request a newer generation.
+    await assert.rejects(ensureWorker(dir, { spawnWorker: () => { assert.fail('third worker spawned'); } }), /replacement.*drain|drain.*replacement/i);
+    assert.equal(getJob(dir, job.id).status, 'running');
+    const marker = readFileSync(join(dir, 'worker.handoff'), 'utf8');
+    assert.match(marker, /old:/);
+    writeFileSync(nextLock, actual);
+    release();
+    await old;
+    await until(() => !existsSync(nextLock), 3000);
+    assert.equal(getJob(dir, job.id).status, 'succeeded');
+  } finally {
+    release?.(); stop.abort(); await old.catch(() => {});
+    if (next?.exitCode === null && next.signalCode === null) {
+      next.ref(); const closed = once(next, 'close'); next.kill('SIGTERM'); await closed;
+    }
+  }
+});
+
+test('file-in refuses an unresponsive live owner without replacing it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-file-in-unresponsive-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store'); mkdirSync(dir);
+  const lock = join(dir, 'worker.lock');
+  writeFileSync(lock, `pid: ${process.pid}\ntoken: live-but-unresponsive\nprotocolVersion: 3\nbuildId: older-build\n`);
+  await assert.rejects(ensureFileInWorker(dir, { spawnWorker: () => { assert.fail('forced takeover'); } }), /cannot prove owner dead/);
+  assert.equal(existsSync(join(dir, 'worker.next.lock')), false);
+  assert.match(readFileSync(lock, 'utf8'), /live-but-unresponsive/);
 });

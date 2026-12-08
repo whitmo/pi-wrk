@@ -95,8 +95,9 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       if (old.buildId === buildId) return;
       const next = nextIdentity(storeDir);
       if (next && await ping(storeDir, next)) {
-        if (next.buildId !== buildId || next.replaces !== old.token) throw new Error('another replacement is active; cannot replace it');
+        if (next.protocolVersion !== protocolVersion || next.replaces !== old.token) throw new Error('another incompatible replacement is active; cannot replace it');
         if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
+        if (next.buildId !== buildId) throw new Error('older replacement draining; let it promote, then retry for the current build');
         return;
       }
       if (next && !workerDefinitelyDead(next)) {
@@ -149,6 +150,24 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     await delay(100);
   }
   throw new Error(`worker startup failed after ${retries + 1} attempts: ${attempts.join('; ')}; see ${join(storeDir, 'worker.log')}`);
+}
+
+// The file-in pipe needs a live compatible reader, not the newest job runner.
+// Do not force a rolling replacement at session startup when the current
+// worker still serves its FIFO; job submissions keep ensureWorker's build check.
+export async function ensureFileInWorker(storeDir, options) {
+  storeDir = resolve(storeDir);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const owner = identity(storeDir);
+    if (owner?.protocolVersion !== protocolVersion) break;
+    const handoff = (() => { try { return YAML.parse(readFileSync(join(storeDir, 'worker.handoff'), 'utf8')); } catch { return null; } })();
+    if (handoff?.old === owner.token) break;
+    if (await ping(storeDir, owner, 1200) && identity(storeDir)?.token === owner.token) {
+      const latest = (() => { try { return YAML.parse(readFileSync(join(storeDir, 'worker.handoff'), 'utf8')); } catch { return null; } })();
+      if (latest?.old !== owner.token) return;
+    }
+  }
+  return ensureWorker(storeDir, options);
 }
 
 async function ownWorker(storeDir, replaces) {

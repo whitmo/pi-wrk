@@ -32,6 +32,11 @@ worker is down. Use one writer at a
 time: POSIX FIFOs cannot frame simultaneous raw Markdown writers, so their
 messages can combine. Use the helper when durability or concurrent writers
 matter. The worker owns FIFO readers, including the broadcast reader.
+At startup, file-in reuses a responsive compatible worker even if job-runner
+code has changed; it does not start a replacement just for the pipe. If its
+owner is unresponsive, the pipe reports an error without taking over a live
+process. Use the mailbox helper while checking worker health and active jobs;
+never kill an unverified owner to unblock a FIFO.
 
 The recovered CIPR inbox path still works: files written directly to
 `.agents/pi/file-in/` are treated as `general` handoffs after a 250 ms quiet period. The worker
