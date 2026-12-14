@@ -5,6 +5,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from '@sinclair/typebox';
 import { captureFocus } from '../src/focus.mjs';
 import { selectCheckout } from '../src/checkout-selection.mjs';
+import { loadFreshWorkspace } from '../src/workspace-loader.mjs';
 import { parseInput } from '../src/input-syntax.mjs';
 import { generateName, loadNameWords } from '../src/names.mjs';
 import { readTab, readTabScreen } from '../src/zellij-watch.mjs';
@@ -737,9 +738,14 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
   });
 }
 
+// Reloads must not reuse a workspace module cached before an API addition.
+export async function loadWorkspaceModule(url = new URL('../src/workspaces.mjs', import.meta.url)) {
+  return loadFreshWorkspace(url);
+}
+
 export default async function extension(pi: ExtensionAPI): Promise<void> {
   const [request, store, worker, workspaces] = await Promise.all([
-    import('../src/request.mjs'), import('../src/store.mjs'), import('../src/worker.mjs'), import('../src/workspaces.mjs'),
+    import('../src/request.mjs'), import('../src/store.mjs'), import('../src/worker.mjs'), loadWorkspaceModule(),
   ]);
   const inbox = registerFileIn(pi, { projectRoot, storePath: store.storePath, ensureWorker: worker.ensureFileInWorker });
   createExtension(pi, {
