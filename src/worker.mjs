@@ -218,7 +218,8 @@ async function ownWorker(storeDir, replaces) {
       requested = true;
       try {
         const message = JSON.parse(data.toString());
-        if (message.token === token && message.action === 'handoff' && !replaces) {
+        // A promoted replacement is also an incumbent; only the worker.lock owner can hand off.
+        if (message.token === token && message.action === 'handoff' && identity(storeDir)?.token === token) {
           const next = nextIdentity(storeDir);
           if (next?.replaces === token && next.protocolVersion === protocolVersion && next.buildId && next.token && await ping(storeDir, next)) {
             const marker = join(storeDir, 'worker.handoff');
