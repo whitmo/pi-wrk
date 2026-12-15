@@ -103,6 +103,9 @@ test('Pi reload uses current fixture worker build and preserves each admission',
   for (const path of ['src', 'bin', 'extensions']) cpSync(new URL(path, source), join(root, path), { recursive: true });
   cpSync(new URL('../docs/sorted_short_words.csv', import.meta.url), join(root, 'docs/sorted_short_words.csv'), { recursive: true });
   cpSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
+  // Delay only this fixture worker after publishing its lock, before listening.
+  const workerPath = join(root, 'src/worker.mjs');
+  writeFileSync(workerPath, readFileSync(workerPath, 'utf8').replace('      closeSync(fd);\n      break;', '      closeSync(fd);\n      await delay(3600);\n      break;'));
   symlinkSync(resolve('node_modules'), join(root, 'node_modules'), 'dir');
   const { default: extension } = await createJiti(import.meta.url).import(join(root, 'extensions/index.ts'));
   const { listJobs } = await import(pathToFileURL(join(root, 'src/store.mjs')).href);
@@ -114,15 +117,18 @@ test('Pi reload uses current fixture worker build and preserves each admission',
     await h.event('session_start', { reason });
     active = h;
     const owner = await until(() => lock(dir));
-    if (reason === 'start') await until(async () => {
-      try {
-        await ensureFileInWorker(dir, { spawnWorker: () => { throw new Error('file-in worker not ready'); }, retries: 0 });
-        return true;
-      } catch (error) {
-        if (error.message.includes('file-in worker not ready')) return false;
-        throw error;
+    if (reason === 'start') {
+      const deadline = Date.now() + 15000;
+      let ready = false, lastError;
+      while (Date.now() < deadline && !ready) {
+        if (lock(dir)?.token !== owner.token) throw new Error('fixture worker ownership changed during startup');
+        try {
+          await ensureFileInWorker(dir, { spawnWorker: () => { throw new Error('fixture probe must not spawn'); }, retries: 0 });
+          ready = true;
+        } catch (error) { lastError = error; await delay(50); }
       }
-    });
+      if (!ready) throw new Error('fixture worker did not become ready', { cause: lastError });
+    }
     if (reason === 'start') assert.equal(owner.buildId, fixtureBuild(root));
     assert.equal(h.notices.some(note => note.type === 'error'), false, JSON.stringify(h.notices));
     return h;
