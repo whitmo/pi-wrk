@@ -68,13 +68,14 @@ const nextIdentity = storeDir => {
 };
 
 // Lock values are untrusted: only fixed-format identities may appear in errors.
-function replacementIdentityError(incumbentToken, successor) {
+function replacementIdentityError(incumbent, successor) {
+  const incumbentToken = incumbent?.token;
   const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
   const token = value => display(value, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
   const build = value => display(value, /^[0-9a-f]{64}$/i);
   const protocol = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'unknown';
   const differences = [
-    ...(incumbentToken != null && successor?.replaces !== incumbentToken ? ['ownership'] : []),
+    ...(incumbent && successor?.replaces !== incumbentToken ? ['ownership'] : []),
     ...(successor?.protocolVersion !== protocolVersion ? ['protocol'] : []),
     ...(successor?.buildId !== buildId ? ['build'] : []),
   ];
@@ -109,16 +110,16 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       if (old.buildId === buildId) return;
       const next = nextIdentity(storeDir);
       if (next && await ping(storeDir, next)) {
-        if (next.protocolVersion !== protocolVersion || next.replaces !== old.token) throw replacementIdentityError(old.token, next);
+        if (next.protocolVersion !== protocolVersion || next.replaces !== old.token) throw replacementIdentityError(old, next);
         if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
-        if (next.buildId !== buildId) throw replacementIdentityError(old.token, next);
+        if (next.buildId !== buildId) throw replacementIdentityError(old, next);
         return;
       }
       if (next && !workerDefinitelyDead(next)) {
         const until = Date.now() + timeoutMs;
         while (Date.now() < until && !workerDefinitelyDead(next)) {
           if (await ping(storeDir, next, 100)) {
-            if (next.buildId !== buildId || next.replaces !== old.token) throw replacementIdentityError(old.token, next);
+            if (next.buildId !== buildId || next.replaces !== old.token) throw replacementIdentityError(old, next);
             if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
             return;
           }
@@ -144,11 +145,11 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       const current = replacement ? nextIdentity(storeDir) : identity(storeDir);
       if (current && await ping(storeDir, current, 100)) {
         if (current.protocolVersion !== protocolVersion) {
-          if (replacement) throw replacementIdentityError(replacement, current);
+          if (replacement) throw replacementIdentityError(old, current);
           throw incompatibleWorker();
         }
         if (replacement) {
-          if (current.replaces !== replacement || current.buildId !== buildId) throw replacementIdentityError(replacement, current);
+          if (current.replaces !== replacement || current.buildId !== buildId) throw replacementIdentityError(old, current);
           if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
         }
         return;

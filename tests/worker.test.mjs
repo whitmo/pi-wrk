@@ -1114,6 +1114,36 @@ test('responsive successors with wrong ownership, protocol, or unsafe fields are
   }
 });
 
+test('present incumbent with null token still reports ownership mismatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-null-incumbent-'));
+  const token = randomUUID();
+  const socketDir = join('/tmp', `pi-wrk-${process.getuid()}`);
+  mkdirSync(socketDir, { recursive: true });
+  const socket = join(socketDir, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${token}.sock`);
+  const server = createServer(connection => connection.end(`${token}\n`));
+  try {
+    server.listen(socket); await once(server, 'listening');
+    // Discover caller build from a disposable worker, not from an exported test seam.
+    const stop = new AbortController();
+    const owner = runWorker({ storeDir: dir, signal: stop.signal, pollMs: 5 });
+    try {
+      await until(() => existsSync(join(dir, 'worker.lock')));
+      const original = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
+      writeFileSync(join(dir, 'worker.lock'), YAML.stringify({ ...original, token: null, buildId: 'a'.repeat(64) }));
+      writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify({ pid: process.pid, token, replaces: randomUUID(), protocolVersion: 3, buildId: original.buildId }));
+      let error;
+      await assert.rejects(ensureWorker(dir, { spawnWorker: () => assert.fail('unexpected launch') }), cause => { error = cause; return true; });
+      assert.match(error.message, /mismatch: ownership; incumbent token=unknown/);
+      assert.match(error.message, new RegExp(`successor replaces=${YAML.parse(readFileSync(join(dir, 'worker.next.lock'), 'utf8')).replaces}`));
+      assert.equal(existsSync(join(dir, 'worker.handoff')), false);
+    } finally { stop.abort(); await owner.catch(() => {}); }
+  } finally {
+    await new Promise(resolveClosed => server.close(resolveClosed));
+    rmSync(socket, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('responsive pending successor without incumbent reports unknown ownership, not service', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-pending-no-incumbent-'));
   const token = randomUUID();
