@@ -995,12 +995,17 @@ test('stale caller reports replacement identity without disturbing live jobs', a
   const job = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
     request: { runner: 'agent', prompt: 'hold', lifetime: 'independent' } });
   let release, runs = 0, next;
+  const children = [];
   const stop = new AbortController();
   const old = incumbent.runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal, runners: {
     agent: async () => { runs++; await new Promise(resolve => { release = resolve; }); return { summary: 'done' }; },
   } });
   const lock = name => YAML.parse(readFileSync(join(dir, name), 'utf8'));
-  const launched = (command, args, config) => { next = spawn(command, [join(fixtureRoot, 'bin/pi-wrk.mjs'), ...args.slice(1)], config); return next; };
+  const launched = (command, args, config) => {
+    next = spawn(command, [join(fixtureRoot, 'bin/pi-wrk.mjs'), ...args.slice(1)], config);
+    children.push(next);
+    return next;
+  };
   try {
     await until(() => getJob(dir, job.id).status === 'running', 4000);
     assert.equal(lock('worker.lock').buildId, originalBuild);
@@ -1015,9 +1020,12 @@ test('stale caller reports replacement identity without disturbing live jobs', a
     assert.match(first.message, new RegExp(buildA));
     assert.match(first.message, new RegExp(buildB));
     await until(() => existsSync(join(dir, 'worker.next.lock')), 4000);
+    assert.equal(children.length, 1);
+    assert.equal(existsSync(join(dir, 'worker.handoff')), false, 'first refusal cannot hand off');
     const oldLock = readFileSync(join(dir, 'worker.lock'), 'utf8');
     const nextLock = readFileSync(join(dir, 'worker.next.lock'), 'utf8');
     const oldToken = lock('worker.lock').token;
+    const successorToken = lock('worker.next.lock').token;
     assert.equal(lock('worker.next.lock').replaces, oldToken);
     let second;
     await assert.rejects(callerA.ensureWorker(dir, { spawnWorker: () => assert.fail('extra launch') }), error => { second = error; return /build/.test(error.message); });
@@ -1026,6 +1034,7 @@ test('stale caller reports replacement identity without disturbing live jobs', a
     assert.match(second.message, new RegExp(`caller expected build=${buildA}`));
     assert.match(second.message, new RegExp(`successor observed build=${buildB}`));
     assert.match(second.message, /mismatch: build;/);
+    assert.doesNotMatch(second.message, /old worker remains serving/);
     assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), oldLock);
     assert.equal(readFileSync(join(dir, 'worker.next.lock'), 'utf8'), nextLock);
     assert.equal(getJob(dir, job.id).status, 'running');
@@ -1036,14 +1045,18 @@ test('stale caller reports replacement identity without disturbing live jobs', a
     const callerB = await load('caller-b');
     await callerB.ensureWorker(dir, { spawnWorker: () => assert.fail('extra launch') });
     release();
-    await old;
-    await until(() => !existsSync(join(dir, 'worker.next.lock')), 4000);
+    await until(() => !existsSync(join(dir, 'worker.next.lock')) &&
+      lock('worker.lock').token === successorToken && lock('worker.lock').buildId === buildB, 4000);
+    let timer;
+    try {
+      await Promise.race([old, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('incumbent did not drain')), 4000); })]);
+    } finally { clearTimeout(timer); }
     assert.equal(getJob(dir, job.id).status, 'succeeded');
     assert.equal(runs, 1);
   } finally {
     release?.(); stop.abort(); await old.catch(() => {});
-    if (next?.exitCode === null && next.signalCode === null) {
-      next.ref(); const closed = once(next, 'close'); next.kill('SIGTERM'); await closed;
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) {
+      child.ref(); const closed = once(child, 'close'); child.kill('SIGTERM'); await closed;
     }
     rmSync(root, { recursive: true, force: true });
   }
@@ -1080,6 +1093,8 @@ test('responsive successors with wrong ownership, protocol, or unsafe fields are
       assert.match(error.message, new RegExp(`incumbent token=${incumbent.token}`));
       assert.match(error.message, new RegExp(`caller expected build=${incumbent.buildId}; successor observed build=${incumbent.buildId}`));
       assert.match(error.message, new RegExp(`mismatch: ${expected};`));
+      if (label === 'ownership') assert.match(error.message, new RegExp(`successor replaces=${replaces}`));
+      if (label === 'protocol') assert.match(error.message, /caller expected protocol=3; successor observed protocol=2/);
       if (['unsafe', 'long', 'missing'].includes(label)) {
         assert.match(error.message, /successor replaces=unknown/);
         assert.doesNotMatch(error.message, /private-path|\n|x{100}/);
@@ -1095,6 +1110,28 @@ test('responsive successors with wrong ownership, protocol, or unsafe fields are
   } finally {
     stop.abort(); await old.catch(() => {});
     for (const { server, socket } of servers) { await new Promise(resolve => server.close(resolve)); rmSync(socket, { force: true }); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('responsive pending successor without incumbent reports unknown ownership, not service', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-pending-no-incumbent-'));
+  const token = randomUUID();
+  const socketDir = join('/tmp', `pi-wrk-${process.getuid()}`);
+  mkdirSync(socketDir, { recursive: true });
+  const socket = join(socketDir, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${token}.sock`);
+  const server = createServer(connection => connection.end(`${token}\n`));
+  try {
+    server.listen(socket); await once(server, 'listening');
+    writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify({ pid: process.pid, token, replaces: randomUUID(), protocolVersion: 3, buildId: 'a'.repeat(64) }));
+    let error;
+    await assert.rejects(ensureWorker(dir, { spawnWorker: () => assert.fail('third worker') }), cause => { error = cause; return true; });
+    assert.match(error.message, /mismatch: build; incumbent token=unknown/);
+    assert.doesNotMatch(error.message, /old worker remains serving|mismatch: ownership/);
+    assert.equal(existsSync(join(dir, 'worker.next.lock')), true);
+  } finally {
+    await new Promise(resolveClosed => server.close(resolveClosed));
+    rmSync(socket, { force: true });
     rmSync(dir, { recursive: true, force: true });
   }
 });

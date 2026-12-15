@@ -78,7 +78,7 @@ function replacementIdentityError(incumbentToken, successor) {
     ...(successor?.protocolVersion !== protocolVersion ? ['protocol'] : []),
     ...(successor?.buildId !== buildId ? ['build'] : []),
   ];
-  return new Error(`replacement identity mismatch: ${differences.join(', ')}; incumbent token=${token(incumbentToken)}; successor replaces=${token(successor?.replaces)}; caller expected protocol=${protocol(protocolVersion)}; successor observed protocol=${protocol(successor?.protocolVersion)}; caller expected build=${build(buildId)}; successor observed build=${build(successor?.buildId)}; old worker remains serving`);
+  return new Error(`replacement identity mismatch: ${differences.join(', ')}; incumbent token=${token(incumbentToken)}; successor replaces=${token(successor?.replaces)}; caller expected protocol=${protocol(protocolVersion)}; successor observed protocol=${protocol(successor?.protocolVersion)}; caller expected build=${build(buildId)}; successor observed build=${build(successor?.buildId)}`);
 }
 
 export async function ensureWorker(storeDir, { workerCommand = process.execPath, timeoutMs = 15000, spawnWorker = spawn, retries = 2 } = {}) {
