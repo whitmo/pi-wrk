@@ -1,13 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, cpSync, symlinkSync, readFileSync, readdirSync, existsSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import YAML from 'yaml';
 import { createJiti } from 'jiti';
 
 const { loadWorkspaceModule } = await createJiti(import.meta.url).import('../extensions/index.ts');
+
+async function until(read, timeout = 15000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const result = read();
+    if (result) return result;
+    await delay(50);
+  }
+  throw new Error('fixture did not reach expected state before timeout');
+}
+
+function lock(dir, name = 'worker.lock') {
+  const path = join(dir, name);
+  return existsSync(path) ? YAML.parse(readFileSync(path, 'utf8')) : null;
+}
+
+function fixtureBuild(root) {
+  const src = join(root, 'src');
+  const files = [...readdirSync(src).filter(name => name.endsWith('.mjs')).map(name => `./${name}`), '../bin/pi-wrk.mjs', '../docs/sorted_short_words.csv'].sort();
+  return createHash('sha256').update(files.map(name => `${name}\0${readFileSync(resolve(src, name)).toString('base64')}`).join('\0')).digest('hex');
+}
+
+function piHarness(root, branch) {
+  const events = new Map(), commands = new Map(), notices = [];
+  const context = {
+    cwd: root, mode: 'tui', hasUI: true,
+    ui: { notify: (message, type) => notices.push({ message, type }), setStatus: () => {}, select: async () => undefined },
+    sessionManager: { getSessionId: () => 'fixture-session', getBranch: () => branch },
+    isIdle: () => true, abort: () => {},
+  };
+  const pi = {
+    on: (name, handler) => { const handlers = events.get(name) ?? []; handlers.push(handler); events.set(name, handlers); },
+    registerCommand: (name, config) => commands.set(name, config.handler), registerTool: () => {},
+    events: { on: () => {}, emit: () => {} }, sendUserMessage: () => {}, sendMessage: () => {},
+    appendEntry: (customType, data) => branch.push({ id: `entry-${branch.length}`, type: 'custom', customType, data }),
+  };
+  return {
+    pi, notices,
+    event: async (name, payload) => { for (const handler of events.get(name) ?? []) await handler(payload, context); },
+    command: (name, args) => commands.get(name)(args, context),
+  };
+}
+
+function stopFixtureWorker(dir) {
+  for (const name of ['worker.next.lock', 'worker.lock']) {
+    const owner = lock(dir, name);
+    if (!owner?.pid || !Number.isSafeInteger(owner.pid)) continue;
+    try {
+      const command = execFileSync('ps', ['-p', String(owner.pid), '-o', 'command='], { encoding: 'utf8' });
+      if (command.includes(join(dir, '..', '..', 'bin', 'pi-wrk.mjs')) || command.includes('pi-wrk.mjs') && command.includes(dir)) process.kill(owner.pid, 'SIGTERM');
+    } catch { /* already exited */ }
+  }
+}
+
 
 test('extension loads updated workspace API after a module was already cached', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-workspace-reload-'));
@@ -20,6 +77,63 @@ test('extension loads updated workspace API after a module was already cached', 
 
   assert.equal((await import(url.href)).createJobWorkspace, undefined);
   assert.equal((await loadWorkspaceModule(url)).createJobWorkspace(), 'ready');
+});
+
+test('Pi reload uses current fixture worker build and preserves each admission', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-extension-fixture-'));
+  const source = new URL('../', import.meta.url);
+  for (const path of ['src', 'bin', 'extensions']) cpSync(new URL(path, source), join(root, path), { recursive: true });
+  cpSync(new URL('../docs/sorted_short_words.csv', import.meta.url), join(root, 'docs/sorted_short_words.csv'), { recursive: true });
+  cpSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
+  symlinkSync(resolve('node_modules'), join(root, 'node_modules'), 'dir');
+  const dir = join(root, '.agents', 'wrk');
+  t.after(async () => {
+    stopFixtureWorker(dir);
+    await until(() => ['worker.lock', 'worker.next.lock'].every(name => !lock(dir, name)), 5000).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+  const { default: extension } = await createJiti(import.meta.url).import(join(root, 'extensions/index.ts'));
+  const { listJobs } = await import(pathToFileURL(join(root, 'src/store.mjs')).href);
+  const branch = [];
+  const load = async reason => {
+    const h = piHarness(root, branch);
+    await extension(h.pi);
+    await h.event('session_start', { reason });
+    return h;
+  };
+  const submit = async (h, letter) => {
+    const shell = `printf '${letter}\\n' >> ${join(root, 'executions')}`;
+    await h.command('bg', `sh:{command: ${JSON.stringify(shell)}}`);
+    try { return await until(() => listJobs(dir).find(job => job.request?.options?.command === shell && job.status === 'succeeded')); }
+    catch (error) { throw new Error(`${error.message}; notices=${JSON.stringify(h.notices)} jobs=${JSON.stringify(listJobs(dir))} log=${existsSync(join(dir, 'worker.log')) ? readFileSync(join(dir, 'worker.log'), 'utf8') : ''}`); }
+  };
+  let h = await load('start');
+  const a = await submit(h, 'A');
+  const first = await until(() => lock(dir));
+  assert.equal(first.buildId, fixtureBuild(root));
+  appendFileSync(join(root, 'src/worker.mjs'), '\n// fixture build B\n');
+  await h.event('session_shutdown', { reason: 'reload' });
+  h = await load('reload');
+  const b = await submit(h, 'B');
+  const next = await until(() => { const owner = lock(dir); return owner?.token !== first.token && owner; });
+  assert.equal(next.replaces, first.token);
+  assert.notEqual(next.buildId, first.buildId);
+  assert.equal(next.buildId, fixtureBuild(root));
+  await until(() => !lock(dir, 'worker.next.lock'));
+  const c = await submit(h, 'C');
+  assert.equal(lock(dir).token, next.token);
+  assert.equal(lock(dir, 'worker.next.lock'), null);
+  assert.equal(new Set([a.id, b.id, c.id]).size, 3);
+  assert.equal(listJobs(dir).length, 3);
+  assert.deepEqual(readFileSync(join(root, 'executions'), 'utf8').trim().split('\n').sort(), ['A', 'B', 'C']);
+  for (const name of ['request.mjs', 'store.mjs']) {
+    const path = join(root, 'src', name);
+    const content = readFileSync(path);
+    try {
+      rmSync(path);
+      await assert.rejects(extension(piHarness(root, branch).pi), /ERR_MODULE_NOT_FOUND|Cannot find module/);
+    } finally { writeFileSync(path, content); }
+  }
 });
 
 test('fresh extension workspace API creates and cleans a job worktree', async t => {

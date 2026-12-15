@@ -20,6 +20,19 @@ main or the submitting branch. Conflicts retain the unresolved worktree;
 inspect the job error and its retained paths. Worktrees are not removed
 automatically.
 
+## Reload and worker ownership
+
+Pi `/reload` refreshes the extension's direct `workspaces`, `request`,
+`store`, and `worker` runtime imports from the selected checkout. The worker
+build fingerprint changes with the checkout's build inputs. Static and
+transitive imports are not all refreshed; restart Pi when those change.
+A replacement must still match the incumbent token, protocol, and current
+build before handoff. An incompatible protocol requires an operator to let
+active work drain and inspect the worker before restarting. A failed standby
+leaves the incumbent serving; an older live standby may first promote and
+require another submission to start the current build. This behavior was
+verified with disposable workers only; no production worker was touched.
+
 ## Focus awareness
 
 Context-only inheritance is on by default when the submitting branch has

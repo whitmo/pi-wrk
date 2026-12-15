@@ -745,7 +745,10 @@ export async function loadWorkspaceModule(url = new URL('../src/workspaces.mjs',
 
 export default async function extension(pi: ExtensionAPI): Promise<void> {
   const [request, store, worker, workspaces] = await Promise.all([
-    import('../src/request.mjs'), import('../src/store.mjs'), import('../src/worker.mjs'), loadWorkspaceModule(),
+    loadFreshWorkspace(new URL('../src/request.mjs', import.meta.url)),
+    loadFreshWorkspace(new URL('../src/store.mjs', import.meta.url)),
+    loadFreshWorkspace(new URL('../src/worker.mjs', import.meta.url)),
+    loadWorkspaceModule(),
   ]);
   const inbox = registerFileIn(pi, { projectRoot, storePath: store.storePath, ensureWorker: worker.ensureFileInWorker });
   createExtension(pi, {
