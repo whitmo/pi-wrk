@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync, cpSync, symlinkSync, appendFileSync, readdirSync } from 'node:fs';
 import { admitJob, getJob, readJobOutput, requestCancel, touchOwner } from '../src/store.mjs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import YAML from 'yaml';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { runWorker, ensureWorker, ensureFileInWorker } from '../src/worker.mjs';
 import { createRunners } from '../src/runners.mjs';
 import { createJobWorkspace } from '../src/workspaces.mjs';
@@ -972,6 +975,162 @@ test('file-in reuses responsive compatible owner despite a build change', async 
   } finally { stop.abort(); await old; }
 });
 
+test('stale caller reports replacement identity without disturbing live jobs', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-stale-caller-'));
+  const fixtureRoot = join(root, 'checkout');
+  const dir = join(root, 'store');
+  mkdirSync(fixtureRoot);
+  for (const name of ['src', 'bin']) cpSync(new URL(`../${name}`, import.meta.url), join(fixtureRoot, name), { recursive: true });
+  cpSync(new URL('../docs/sorted_short_words.csv', import.meta.url), join(fixtureRoot, 'docs/sorted_short_words.csv'), { recursive: true });
+  symlinkSync(resolve('node_modules'), join(fixtureRoot, 'node_modules'), 'dir');
+  const workerPath = join(fixtureRoot, 'src/worker.mjs');
+  const words = join(fixtureRoot, 'docs/sorted_short_words.csv');
+  const build = () => {
+    const files = [...readdirSync(join(fixtureRoot, 'src')).filter(name => name.endsWith('.mjs')).map(name => `./${name}`), '../bin/pi-wrk.mjs', '../docs/sorted_short_words.csv'].sort();
+    return createHash('sha256').update(files.map(name => `${name}\0${readFileSync(resolve(fixtureRoot, 'src', name)).toString('base64')}`).join('\0')).digest('hex');
+  };
+  const load = async label => import(`${pathToFileURL(workerPath).href}?${label}`);
+  const originalBuild = build();
+  const incumbent = await load('incumbent');
+  const job = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
+    request: { runner: 'agent', prompt: 'hold', lifetime: 'independent' } });
+  let release, runs = 0, next;
+  const stop = new AbortController();
+  const old = incumbent.runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal, runners: {
+    agent: async () => { runs++; await new Promise(resolve => { release = resolve; }); return { summary: 'done' }; },
+  } });
+  const lock = name => YAML.parse(readFileSync(join(dir, name), 'utf8'));
+  const launched = (command, args, config) => { next = spawn(command, [join(fixtureRoot, 'bin/pi-wrk.mjs'), ...args.slice(1)], config); return next; };
+  try {
+    await until(() => getJob(dir, job.id).status === 'running', 4000);
+    assert.equal(lock('worker.lock').buildId, originalBuild);
+    appendFileSync(words, '\ncaller-a');
+    const buildA = build();
+    const callerA = await load('caller-a');
+    appendFileSync(words, '\nworker-b');
+    const buildB = build();
+    assert.equal(new Set([originalBuild, buildA, buildB]).size, 3);
+    let first;
+    await assert.rejects(callerA.ensureWorker(dir, { spawnWorker: launched, timeoutMs: 4000 }), error => { first = error; return /build/.test(error.message); });
+    assert.match(first.message, new RegExp(buildA));
+    assert.match(first.message, new RegExp(buildB));
+    await until(() => existsSync(join(dir, 'worker.next.lock')), 4000);
+    const oldLock = readFileSync(join(dir, 'worker.lock'), 'utf8');
+    const nextLock = readFileSync(join(dir, 'worker.next.lock'), 'utf8');
+    const oldToken = lock('worker.lock').token;
+    assert.equal(lock('worker.next.lock').replaces, oldToken);
+    let second;
+    await assert.rejects(callerA.ensureWorker(dir, { spawnWorker: () => assert.fail('extra launch') }), error => { second = error; return /build/.test(error.message); });
+    assert.match(second.message, new RegExp(`incumbent token=${oldToken}`));
+    assert.match(second.message, new RegExp(`successor replaces=${oldToken}`));
+    assert.match(second.message, new RegExp(`caller expected build=${buildA}`));
+    assert.match(second.message, new RegExp(`successor observed build=${buildB}`));
+    assert.match(second.message, /mismatch: build;/);
+    assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), oldLock);
+    assert.equal(readFileSync(join(dir, 'worker.next.lock'), 'utf8'), nextLock);
+    assert.equal(getJob(dir, job.id).status, 'running');
+    assert.equal(runs, 1);
+    assert.equal(next.exitCode, null);
+    assert.equal(next.signalCode, null);
+    assert.equal(YAML.parse(readFileSync(join(dir, 'worker.handoff'), 'utf8')).old, oldToken);
+    const callerB = await load('caller-b');
+    await callerB.ensureWorker(dir, { spawnWorker: () => assert.fail('extra launch') });
+    release();
+    await old;
+    await until(() => !existsSync(join(dir, 'worker.next.lock')), 4000);
+    assert.equal(getJob(dir, job.id).status, 'succeeded');
+    assert.equal(runs, 1);
+  } finally {
+    release?.(); stop.abort(); await old.catch(() => {});
+    if (next?.exitCode === null && next.signalCode === null) {
+      next.ref(); const closed = once(next, 'close'); next.kill('SIGTERM'); await closed;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('responsive successors with wrong ownership, protocol, or unsafe fields are refused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-identity-'));
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, signal: stop.signal, pollMs: 5 });
+  const nextPath = join(dir, 'worker.next.lock');
+  const servers = [];
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const incumbent = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
+    writeFileSync(join(dir, 'worker.lock'), YAML.stringify({ ...incumbent, buildId: 'a'.repeat(64) }));
+    const token = randomUUID();
+    const prefix = createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32);
+    const base = join('/tmp', `pi-wrk-${process.getuid()}`);
+    for (const [label, protocolVersion, replaces, expected] of [
+      ['ownership', 3, randomUUID(), 'ownership'],
+      ['protocol', 2, incumbent.token, 'protocol'],
+      ['unsafe', 3, '../\nprivate-path', 'ownership'],
+      ['long', 3, 'x'.repeat(10000), 'ownership'],
+      ['missing', 3, undefined, 'ownership'],
+    ]) {
+      const socket = join(base, `${prefix}${protocolVersion === 3 ? `-${token}` : ''}.sock`);
+      const server = createServer(connection => connection.end(`${token}\n`));
+      servers.push({ server, socket });
+      server.listen(socket); await once(server, 'listening');
+      writeFileSync(nextPath, YAML.stringify({ pid: process.pid, token, replaces, protocolVersion, buildId: incumbent.buildId }));
+      let error;
+      await assert.rejects(ensureWorker(dir, { spawnWorker: () => assert.fail('unsafe launch') }), cause => { error = cause; return true; });
+      assert.match(error.message, new RegExp(`mismatch:.*${expected}`), label);
+      assert.match(error.message, new RegExp(`incumbent token=${incumbent.token}`));
+      assert.match(error.message, new RegExp(`caller expected build=${incumbent.buildId}; successor observed build=${incumbent.buildId}`));
+      assert.match(error.message, new RegExp(`mismatch: ${expected};`));
+      if (['unsafe', 'long', 'missing'].includes(label)) {
+        assert.match(error.message, /successor replaces=unknown/);
+        assert.doesNotMatch(error.message, /private-path|\n|x{100}/);
+        assert.ok(error.message.length < 500);
+      }
+      assert.equal(existsSync(join(dir, 'worker.handoff')), false);
+      assert.equal(existsSync(nextPath), true);
+      await new Promise(resolve => server.close(resolve));
+      servers.pop();
+      rmSync(socket, { force: true });
+      rmSync(nextPath);
+    }
+  } finally {
+    stop.abort(); await old.catch(() => {});
+    for (const { server, socket } of servers) { await new Promise(resolve => server.close(resolve)); rmSync(socket, { force: true }); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('newly launched responsive legacy successor reports protocol mismatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-launched-legacy-'));
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, signal: stop.signal, pollMs: 5 });
+  let child, server, socket;
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const incumbent = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
+    writeFileSync(join(dir, 'worker.lock'), YAML.stringify({ ...incumbent, buildId: 'a'.repeat(64) }));
+    const token = randomUUID();
+    socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}.sock`);
+    server = createServer(connection => connection.end(`${token}\n`));
+    await new Promise((resolveListening, reject) => { server.once('error', reject); server.listen(socket, resolveListening); });
+    let error;
+    await assert.rejects(ensureWorker(dir, { timeoutMs: 1500, spawnWorker: () => {
+      child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify({ pid: child.pid, token, replaces: incumbent.token, protocolVersion: 2, buildId: incumbent.buildId }));
+      return child;
+    } }), cause => { error = cause; return true; });
+    assert.match(error.message, /mismatch: protocol;/);
+    assert.match(error.message, /caller expected protocol=3; successor observed protocol=2/);
+    assert.equal(existsSync(join(dir, 'worker.handoff')), false);
+    assert.equal(existsSync(join(dir, 'worker.lock')), true);
+  } finally {
+    stop.abort(); await old.catch(() => {});
+    if (child?.exitCode === null && child.signalCode === null) { child.ref(); const closed = once(child, 'close'); child.kill('SIGTERM'); await closed; }
+    if (server) await new Promise(resolveClosed => server.close(resolveClosed));
+    if (socket) rmSync(socket, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('live older replacement is handed off safely without killing an active old job', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wrk-live-older-next-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -996,7 +1155,7 @@ test('live older replacement is handed off safely without killing an active old 
     writeFileSync(nextLock, actual.replace(/buildId: .*/, 'buildId: older-next-build'));
     // Simulate a new caller after another code upgrade; existing pending worker
     // must receive handoff before the caller can request a newer generation.
-    await assert.rejects(ensureWorker(dir, { spawnWorker: () => { assert.fail('third worker spawned'); } }), /replacement.*drain|drain.*replacement/i);
+    await assert.rejects(ensureWorker(dir, { spawnWorker: () => { assert.fail('third worker spawned'); } }), /replacement identity mismatch: build/);
     assert.equal(getJob(dir, job.id).status, 'running');
     const marker = readFileSync(join(dir, 'worker.handoff'), 'utf8');
     assert.match(marker, /old:/);
