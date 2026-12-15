@@ -15,7 +15,7 @@ const { loadWorkspaceModule } = await createJiti(import.meta.url).import('../ext
 async function until(read, timeout = 15000) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
-    const result = read();
+    const result = await read();
     if (result) return result;
     await delay(50);
   }
@@ -24,7 +24,8 @@ async function until(read, timeout = 15000) {
 
 function lock(dir, name = 'worker.lock') {
   const path = join(dir, name);
-  return existsSync(path) ? YAML.parse(readFileSync(path, 'utf8')) : null;
+  try { return YAML.parse(readFileSync(path, 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
 function fixtureBuild(root) {
@@ -92,8 +93,8 @@ test('Pi reload uses current fixture worker build and preserves each admission',
   let active;
   t.after(async () => {
     try {
-      if (active) await active.event('session_shutdown', { reason: 'quit' });
-      await stopFixtureWorker(dir, root);
+      try { if (active) await active.event('session_shutdown', { reason: 'quit' }); }
+      finally { await stopFixtureWorker(dir, root); }
     } finally { rmSync(enclosing, { recursive: true, force: true }); }
   });
   mkdirSync(join(enclosing, '.git'));
@@ -112,8 +113,16 @@ test('Pi reload uses current fixture worker build and preserves each admission',
     await extension(h.pi);
     await h.event('session_start', { reason });
     active = h;
-    if (reason === 'start') await ensureFileInWorker(dir);
     const owner = await until(() => lock(dir));
+    if (reason === 'start') await until(async () => {
+      try {
+        await ensureFileInWorker(dir, { spawnWorker: () => { throw new Error('file-in worker not ready'); }, retries: 0 });
+        return true;
+      } catch (error) {
+        if (error.message.includes('file-in worker not ready')) return false;
+        throw error;
+      }
+    });
     if (reason === 'start') assert.equal(owner.buildId, fixtureBuild(root));
     assert.equal(h.notices.some(note => note.type === 'error'), false, JSON.stringify(h.notices));
     return h;
