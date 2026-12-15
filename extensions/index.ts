@@ -749,7 +749,8 @@ export default async function extension(pi: ExtensionAPI): Promise<void> {
     loadFreshWorkspace(new URL('../src/store.mjs', import.meta.url)),
     loadFreshWorkspace(new URL('../src/worker.mjs', import.meta.url)),
     loadWorkspaceModule(),
-  ]);
+  ]) as [typeof import('../src/request.mjs'), typeof import('../src/store.mjs'),
+    typeof import('../src/worker.mjs'), typeof import('../src/workspaces.mjs')];
   const inbox = registerFileIn(pi, { projectRoot, storePath: store.storePath, ensureWorker: worker.ensureFileInWorker });
   createExtension(pi, {
     parseRequest: (text, options) => request.parseRequest(text, options) as Request,
