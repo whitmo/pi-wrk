@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { runWorker, ensureWorker } from '../src/worker.mjs';
+import { runWorker, ensureWorker, ensureFileInWorker } from '../src/worker.mjs';
 import { createRunners } from '../src/runners.mjs';
+import { createJobWorkspace } from '../src/workspaces.mjs';
 
 function fixture(jobs) {
   const items = new Map(jobs.map(j => [j.id, { status: 'queued', ownerId: 'owner', cwd: process.cwd(), projectRoot: process.cwd(), ...j, request: { runner: 'agent', prompt: j.id, lifetime: j.lifetime ?? 'independent', ...j.request } }]));
@@ -444,6 +445,197 @@ test('detached worker executes durable admission and reconnects without duplicat
   }
 });
 
+test('rolling readiness transfers new roots while old jobs drain without replay', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-rolling-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const request = (runner, prompt, queue = null) => ({ runner, prompt, lifetime: 'independent', queue, options: runner === 'shell' ? { command: 'printf new-generation' } : {} });
+  const oldJob = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('agent', 'old', 'serial') });
+  let releaseOld, oldRuns = 0;
+  const old = runWorker({ storeDir: dir, pollMs: 5, runners: { agent: async () => { oldRuns++; await new Promise(resolve => { releaseOld = resolve; }); return { summary: 'old completed' }; } } });
+  let child;
+  try {
+    await until(() => getJob(dir, oldJob.id).status === 'running');
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-compatible-build'));
+    await ensureWorker(dir, { spawnWorker: (command, args, options) => { child = spawn(command, args, options); return child; }, timeoutMs: 4000 });
+    assert.equal(getJob(dir, oldJob.id).status, 'running');
+    const newJob = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('shell', 'new') });
+    const blocked = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('shell', 'queued', 'serial') });
+    await until(() => getJob(dir, newJob.id).status === 'succeeded', 3000);
+    assert.equal(getJob(dir, blocked.id).status, 'queued', 'cross-generation queue exclusion');
+    assert.equal(getJob(dir, oldJob.id).status, 'running');
+    releaseOld();
+    await old;
+    await until(() => getJob(dir, blocked.id).status === 'succeeded', 3000);
+    await until(() => existsSync(join(dir, 'worker.lock')) && !existsSync(join(dir, 'worker.next.lock')), 3000);
+    assert.equal(oldRuns, 1);
+    assert.equal(getJob(dir, oldJob.id).status, 'succeeded');
+  } finally {
+    releaseOld?.();
+    await old.catch(() => {});
+    if (child?.exitCode === null && child.signalCode === null) { child.ref(); const closed = once(child, 'close'); child.kill('SIGTERM'); await closed; }
+  }
+});
+
+test('replacement cannot exceed shared concurrency until an old slot drains', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-rolling-slots-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const held = Array.from({ length: 3 }, (_, i) => admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
+    request: { runner: 'agent', prompt: `held ${i}`, lifetime: 'independent' } }));
+  const releases = [];
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal, concurrency: 3,
+    runners: { agent: async () => { await new Promise(resolve => { releases.push(resolve); }); return {}; } } });
+  let replacement;
+  try {
+    await until(() => held.every(j => getJob(dir, j.id).status === 'running'));
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-build'));
+    await ensureWorker(dir, { timeoutMs: 4000, spawnWorker: (command, args, options) => {
+      replacement = spawn(command, args, options); return replacement;
+    } });
+    const next = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
+      request: { runner: 'shell', prompt: '', lifetime: 'independent', options: { command: 'printf capacity' } } });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(getJob(dir, next.id).status, 'queued');
+    releases.shift()();
+    await until(() => getJob(dir, next.id).status === 'succeeded', 3000);
+  } finally {
+    for (const release of releases) release();
+    stop.abort(); await old.catch(() => {});
+    if (replacement?.exitCode === null && replacement.signalCode === null) {
+      replacement.ref(); const closed = once(replacement, 'close'); replacement.kill('SIGTERM'); await closed;
+    }
+  }
+});
+
+test('concurrent upgrade requests converge on one live replacement', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-concurrent-upgrade-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const first = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
+    request: { runner: 'agent', prompt: 'hold', lifetime: 'independent' } });
+  let release;
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal,
+    runners: { agent: async () => { await new Promise(resolve => { release = resolve; }); return {}; } } });
+  const children = [];
+  try {
+    await until(() => getJob(dir, first.id).status === 'running');
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-build'));
+    const options = { timeoutMs: 4000, spawnWorker: (command, args, config) => {
+      const child = spawn(command, args, config); children.push(child); return child;
+    } };
+    await Promise.all([ensureWorker(dir, options), ensureWorker(dir, options)]);
+    assert.equal(getJob(dir, first.id).status, 'running');
+    assert.ok(existsSync(join(dir, 'worker.next.lock')));
+    const replacement = await import('yaml');
+    const next = replacement.default.parse(readFileSync(join(dir, 'worker.next.lock'), 'utf8'));
+    assert.equal(children.filter(c => c.pid === next.pid).length, 1);
+  } finally {
+    release?.(); await old.catch(() => {}); stop.abort();
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) {
+      child.ref(); const closed = once(child, 'close'); child.kill('SIGTERM'); await closed;
+    }
+  }
+});
+
+test('replacement lost during drain makes old resume without aborting its active job', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-lost-replacement-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const request = prompt => ({ runner: 'agent', prompt, lifetime: 'independent' });
+  const held = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('held') });
+  let release, calls = 0;
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal, runners: {
+    agent: async job => { calls++; if (job.id === held.id) await new Promise(resolve => { release = resolve; }); return {}; },
+  } });
+  let replacement;
+  try {
+    await until(() => getJob(dir, held.id).status === 'running');
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-build'));
+    await ensureWorker(dir, { spawnWorker: (command, args, config) => { replacement = spawn(command, args, config); return replacement; }, timeoutMs: 4000 });
+    replacement.ref();
+    const closed = once(replacement, 'close');
+    replacement.kill('SIGKILL');
+    await closed;
+    await until(() => !existsSync(join(dir, 'worker.handoff')), 3000);
+    const next = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('old resumed') });
+    await until(() => getJob(dir, next.id).status === 'succeeded');
+    assert.equal(getJob(dir, held.id).status, 'running');
+    assert.equal(calls, 2);
+  } finally { release?.(); stop.abort(); await old.catch(() => {}); }
+});
+
+test('failed replacement retries only dead candidates and leaves old scheduler serving', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-retry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const request = prompt => ({ runner: 'agent', prompt, lifetime: 'independent' });
+  const first = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('held') });
+  let release;
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal, runners: { agent: async job => {
+    if (job.id === first.id) await new Promise(resolve => { release = resolve; });
+    return { summary: 'served by old' };
+  } } });
+  try {
+    await until(() => getJob(dir, first.id).status === 'running');
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: old-build'));
+    let attempts = 0;
+    await assert.rejects(ensureWorker(dir, { retries: 1, timeoutMs: 1500, spawnWorker: () => {
+      attempts++;
+      return spawn(process.execPath, ['-e', 'process.exit(17)'], { stdio: 'ignore' });
+    } }), /after 2 attempts.*exited.*worker.log/);
+    assert.equal(attempts, 2);
+    const second = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('still served') });
+    await until(() => getJob(dir, second.id).status === 'succeeded');
+    assert.equal(getJob(dir, first.id).status, 'running');
+    assert.equal(existsSync(join(dir, 'worker.next.lock')), false);
+  } finally { release?.(); stop.abort(); await old; }
+});
+
+test('old workflow children continue after handoff and replacement owns new roots', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-rolling-child-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const request = (runner, prompt) => ({ runner, prompt, lifetime: 'independent', options: runner === 'shell' ? { command: 'printf ready' } : {} });
+  const parent = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('router', 'parent') });
+  let releaseParent, childRuns = 0;
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, concurrency: 3, signal: stop.signal, runners: {
+    router: async (_, { submitChild, getChild }) => {
+      await new Promise(resolve => { releaseParent = resolve; });
+      const child = submitChild(request('agent', 'child'));
+      return { summary: (await getChild(child.id)).summary };
+    },
+    agent: async () => { childRuns++; return { summary: 'old child' }; },
+  } });
+  let replacement;
+  try {
+    await until(() => getJob(dir, parent.id).status === 'routing');
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: old-build'));
+    await ensureWorker(dir, { spawnWorker: (command, args, options) => { replacement = spawn(command, args, options); return replacement; }, timeoutMs: 4000 });
+    const newRoot = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root, request: request('shell', 'new root') });
+    await until(() => getJob(dir, newRoot.id).status === 'succeeded', 3000);
+    releaseParent();
+    await until(() => getJob(dir, parent.id).status === 'succeeded', 3000);
+    await old;
+    assert.equal(childRuns, 1);
+    assert.equal(getJob(dir, parent.id).summary, 'old child');
+  } finally {
+    releaseParent?.(); stop.abort(); await old.catch(() => {});
+    if (replacement?.exitCode === null && replacement.signalCode === null) { replacement.ref(); const closed = once(replacement, 'close'); replacement.kill('SIGTERM'); await closed; }
+  }
+});
+
 test('notice failure cannot overwrite successful runner outcome', async () => {
   const f = fixture([{ id: 'job' }]);
   f.store.writeNotice = () => { throw new Error('notice unavailable'); };
@@ -678,4 +870,156 @@ test('detached worker gives each routed child a different name and carries it in
     assert.notEqual(seen[0].name, seen[1].name);
     assert.equal(seen[0].request.options.name, undefined);
   } finally { await worker.stop(); }
+});
+
+test('worker removes owned clean source worktree on success and retains result branch', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-worker-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'owned', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => {
+    const result = spawnSync('git', ['-C', space.projectRoot, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'result']);
+    assert.equal(result.status, 0);
+    return { summary: 'done' };
+  } });
+  try {
+    await until(() => !existsSync(space.projectRoot));
+    assert.equal(f.items.get('owned').status, 'succeeded');
+    assert.equal(git('branch', '--list', space.branch).includes('source-'), true);
+  } finally { await worker.stop(); }
+});
+
+test('worker retains and reports a dirty source worktree instead of deleting it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-dirty-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'dirty-owned', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => { writeFileSync(join(space.projectRoot, 'dirty.txt'), 'keep'); return { summary: 'done' }; } });
+  try {
+    await until(() => f.items.get('dirty-owned').workspace?.cleaned === false);
+    assert.equal(readFileSync(join(space.projectRoot, 'dirty.txt'), 'utf8'), 'keep');
+    assert.match(f.items.get('dirty-owned').summary, /retained dirty source worktree/);
+    assert.match(f.items.get('dirty-owned').summary, /wrk-source-/);
+  } finally { await worker.stop(); }
+});
+
+test('queued cancellation cleans a source worktree without launching the runner', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-cancel-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'cancel-owned', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd, lifetime: 'session' }]);
+  f.store.ownerAlive = () => false;
+  const worker = await running(f, { agent: async () => { assert.fail('cancelled job launched'); } });
+  try {
+    await until(() => f.items.get('cancel-owned').status === 'cancelled' && !existsSync(space.projectRoot));
+    assert.equal(f.items.get('cancel-owned').workspace.cleaned, true);
+  } finally { await worker.stop(); }
+});
+
+test('skipped conditional job cleans its owned source worktree', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-skipped-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'previous', status: 'failed' }, { id: 'skipped-owned', predecessorId: 'previous', condition: '&&', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => { assert.fail('unsatisfied conditional job launched'); } });
+  try {
+    await until(() => f.items.get('skipped-owned').status === 'skipped');
+    assert.equal(existsSync(space.projectRoot), false);
+    assert.equal(f.items.get('skipped-owned').workspace.cleaned, true);
+  } finally { await worker.stop(); }
+});
+
+test('worker restart reconciles terminal owned worktree left before cleanup', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-owned-restart-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
+  const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
+  const f = fixture([{ id: 'completed-before-crash', status: 'succeeded', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
+  const worker = await running(f, { agent: async () => { assert.fail('terminal job relaunched'); } });
+  try {
+    await until(() => !existsSync(space.projectRoot));
+    assert.equal(f.items.get('completed-before-crash').status, 'succeeded');
+    assert.equal(f.items.get('completed-before-crash').workspace.cleaned, true);
+  } finally { await worker.stop(); }
+});
+
+test('file-in reuses responsive compatible owner despite a build change', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-file-in-owner-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-compatible-build'));
+    await ensureFileInWorker(dir, { spawnWorker: () => { assert.fail('file-in started a replacement'); } });
+    assert.equal(existsSync(join(dir, 'worker.next.lock')), false);
+  } finally { stop.abort(); await old; }
+});
+
+test('live older replacement is handed off safely without killing an active old job', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-live-older-next-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store');
+  const job = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
+    request: { runner: 'agent', prompt: 'hold', lifetime: 'independent' } });
+  let release;
+  const stop = new AbortController();
+  const old = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal, runners: {
+    agent: async () => { await new Promise(resolve => { release = resolve; }); return {}; },
+  } });
+  let next;
+  try {
+    await until(() => getJob(dir, job.id).status === 'running');
+    const lock = join(dir, 'worker.lock');
+    writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, 'buildId: older-owner-build'));
+    await ensureWorker(dir, { timeoutMs: 4000, spawnWorker: (command, args, options) => {
+      next = spawn(command, args, options); return next;
+    } });
+    const nextLock = join(dir, 'worker.next.lock');
+    const actual = readFileSync(nextLock, 'utf8');
+    writeFileSync(nextLock, actual.replace(/buildId: .*/, 'buildId: older-next-build'));
+    // Simulate a new caller after another code upgrade; existing pending worker
+    // must receive handoff before the caller can request a newer generation.
+    await assert.rejects(ensureWorker(dir, { spawnWorker: () => { assert.fail('third worker spawned'); } }), /replacement.*drain|drain.*replacement/i);
+    assert.equal(getJob(dir, job.id).status, 'running');
+    const marker = readFileSync(join(dir, 'worker.handoff'), 'utf8');
+    assert.match(marker, /old:/);
+    writeFileSync(nextLock, actual);
+    release();
+    await old;
+    await until(() => !existsSync(nextLock), 3000);
+    assert.equal(getJob(dir, job.id).status, 'succeeded');
+  } finally {
+    release?.(); stop.abort(); await old.catch(() => {});
+    if (next?.exitCode === null && next.signalCode === null) {
+      next.ref(); const closed = once(next, 'close'); next.kill('SIGTERM'); await closed;
+    }
+  }
+});
+
+test('file-in refuses an unresponsive live owner without replacing it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wrk-file-in-unresponsive-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'store'); mkdirSync(dir);
+  const lock = join(dir, 'worker.lock');
+  writeFileSync(lock, `pid: ${process.pid}\ntoken: live-but-unresponsive\nprotocolVersion: 3\nbuildId: older-build\n`);
+  await assert.rejects(ensureFileInWorker(dir, { spawnWorker: () => { assert.fail('forced takeover'); } }), /cannot prove owner dead/);
+  assert.equal(existsSync(join(dir, 'worker.next.lock')), false);
+  assert.match(readFileSync(lock, 'utf8'), /live-but-unresponsive/);
 });

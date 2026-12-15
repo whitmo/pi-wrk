@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { Type } from '@sinclair/typebox';
 import { captureFocus } from '../src/focus.mjs';
+import { selectCheckout } from '../src/checkout-selection.mjs';
+import { loadFreshWorkspace } from '../src/workspace-loader.mjs';
 import { parseInput } from '../src/input-syntax.mjs';
 import { generateName, loadNameWords } from '../src/names.mjs';
 import { readTab, readTabScreen } from '../src/zellij-watch.mjs';
 import { createTabRegistry } from './at7-tabs.ts';
+import { registerFileIn } from './file-in.ts';
 import { collectFileMessages } from './at7-files.ts';
 import type { At7Message } from './at7-files.ts';
 import { createAt7PeerRelay } from './at7-peers.ts';
@@ -20,6 +24,7 @@ type Request = {
   lifetime: 'session' | 'independent';
   handoff: boolean;
   focusMode?: 'context' | 'active' | 'none';
+  cwd?: string;
   condition?: '&&' | '||' | '~&&' | '~||';
 };
 type Snapshot = { entryId: string; prompt: string; sessionId: string };
@@ -36,6 +41,7 @@ type Job = {
   predecessorId?: string;
   condition?: Request['condition'];
   verdict?: 'success' | 'failure';
+  workspace?: { kind: string; projectRoot: string; cwd: string; branch: string; baseRoot: string; baseCommit: string; cleaned?: boolean };
 };
 type Session = {
   getSessionId(): string;
@@ -43,7 +49,7 @@ type Session = {
 };
 type Context = {
   cwd: string;
-  ui: { notify(message: string, type?: 'info' | 'warning' | 'error'): void; setStatus(key: string, value: string | undefined): void };
+  ui: { notify(message: string, type?: 'info' | 'warning' | 'error'): void; setStatus(key: string, value: string | undefined): void; select(question: string, choices: string[]): Promise<string | undefined> };
   sessionManager: Session;
   isIdle(): boolean;
   abort(): void;
@@ -52,11 +58,11 @@ type Context = {
 };
 type BtwResult = { answer?: string; error?: string };
 type BtwSubmission = { ctx: Context; question: string; accept(): void; done(result: BtwResult): void };
-type Pi = Pick<ExtensionAPI, 'registerCommand' | 'on' | 'events' | 'sendUserMessage' | 'sendMessage' | 'appendEntry'>;
+type Pi = Pick<ExtensionAPI, 'registerCommand' | 'registerTool' | 'on' | 'events' | 'sendUserMessage' | 'sendMessage' | 'appendEntry'>;
 type Dependencies = {
   parseRequest(text: string, options: { alias: string }): Request;
   storePath(root: string): string;
-  admitJob(dir: string, input: { request: Request; ownerId: string; projectRoot: string; cwd: string; handoff?: Job['handoff']; focus?: unknown; initialStatus?: 'running'; predecessorId?: string; condition?: Request['condition']; name?: string }): Job;
+  admitJob(dir: string, input: { request: Request; ownerId: string; projectRoot: string; cwd: string; handoff?: Job['handoff']; workspace?: Job['workspace']; focus?: unknown; initialStatus?: 'running'; predecessorId?: string; condition?: Request['condition']; name?: string }): Job;
   listJobs(dir: string): Job[];
   listQueues?(dir: string): Array<{ name: string }>;
   getJob(dir: string, id: string): Job;
@@ -71,6 +77,9 @@ type Dependencies = {
   closeOwner(dir: string, ownerId: string): void;
   ensureWorker(dir: string): Promise<void>;
   projectRoot(cwd: string): string;
+  selectCheckout?(input: { sourceRoot: string; sourceCwd: string; focus?: unknown; runner: string }): { projectRoot?: string; cwd?: string; create?: { root: string; baseCommit: string }; question?: string; choices?: Array<{ label: string; projectRoot?: string; cwd?: string; create?: { root: string; baseCommit: string } }> };
+  createJobWorkspace?(root: string, baseCommit: string): NonNullable<Job['workspace']>;
+  cleanupJobWorkspace?(workspace: NonNullable<Job['workspace']>): boolean;
   setInterval(callback: () => void, ms: number): ReturnType<typeof setInterval>;
   clearInterval(handle: ReturnType<typeof setInterval>): void;
   newOwnerId(): string;
@@ -101,7 +110,7 @@ function userText(content: unknown): string | undefined {
 }
 
 /** Bind only Pi command/event handlers. External dependencies remain injectable for host-free tests. */
-export function createExtension(pi: Pi, deps: Dependencies): void {
+export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx: Context) => string): void {
   const words = loadNameWords(new URL('../docs/sorted_short_words.csv', import.meta.url));
   const generateWorkItemName = () => generateName(words);
   const display = (job: Job) => job.name ? `${job.name} ${job.id}` : job.id;
@@ -345,11 +354,12 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
       notify(ctx, error instanceof Error ? error.message : String(error), 'error');
     }
   }
-  async function submit(alias: string, args: string, ctx: Context, model?: string): Promise<boolean> {
+  async function submit(alias: string, args: string, ctx: Context, model?: string): Promise<{ job?: Job; error?: string }> {
+    let createdWorkspace: Job['workspace'];
     try {
       const session = current(ctx);
       if (!session) throw new Error('Session owner unavailable; retry after session start');
-      const request = deps.parseRequest(args, { alias });
+      const { cwd: selectedCwd, ...request } = deps.parseRequest(args, { alias });
       if (model) request.options = { ...request.options, model };
       if (request.runner !== 'shell') request.options = {
         ...request.options,
@@ -368,29 +378,62 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
         handoff = { ready: false, snapshot: { entryId: entry.id, prompt: turn.prompt, sessionId: session.sessionId }, reason: 'Awaiting foreground settlement' };
       }
       const dir = session.dir;
-      const root = deps.projectRoot(ctx.cwd);
+      const sourceRoot = deps.projectRoot(ctx.cwd);
+      let cwd = resolve(ctx.cwd);
+      if (selectedCwd) {
+        try { cwd = realpathSync(selectedCwd); }
+        catch { throw new Error(`selected cwd must be an existing Git checkout root: ${selectedCwd}`); }
+        if (!existsSync(join(cwd, '.git')) || deps.projectRoot(cwd) !== cwd)
+          throw new Error(`selected cwd must be a Git checkout root: ${selectedCwd}`);
+      }
+      let root = selectedCwd ? cwd : sourceRoot;
       const focus = request.runner === 'shell' ? undefined : captureFocus(
-        ctx.sessionManager.getBranch(), root, ctx.cwd, request.focusMode, process.env.PI_WRK_FOCUS_EXTENSION,
+        ctx.sessionManager.getBranch(), sourceRoot, ctx.cwd, request.focusMode, process.env.PI_WRK_FOCUS_EXTENSION,
       );
+      if (!selectedCwd && request.runner !== 'shell' && deps.selectCheckout) {
+        let selection = deps.selectCheckout({ sourceRoot, sourceCwd: ctx.cwd, focus, runner: request.runner });
+        if (selection.question) {
+          const choices = selection.choices ?? [];
+          if (!choices.length) throw new Error(selection.question);
+          const label = await ctx.ui.select(selection.question, [...choices.map(choice => choice.label), 'Cancel']);
+          if (!label || label === 'Cancel') throw new Error('Checkout selection cancelled');
+          const chosen = choices.find(choice => choice.label === label);
+          if (!chosen) throw new Error('Invalid checkout selection');
+          selection = chosen;
+        }
+        if (selection.create) {
+          if (!deps.createJobWorkspace) throw new Error('Worktree creation unavailable');
+          createdWorkspace = deps.createJobWorkspace(selection.create.root, selection.create.baseCommit);
+          root = createdWorkspace.projectRoot;
+          cwd = createdWorkspace.cwd;
+        } else if (selection.projectRoot && selection.cwd) { root = selection.projectRoot; cwd = selection.cwd; }
+      }
       if (request.condition && !session.lastRootId) throw new Error('No predecessor root job in this session');
       await deps.ensureWorker(dir);
       if (current(ctx) !== session) throw new Error('Session changed while starting worker; retry submission');
       const job = admitNamed(dir, {
         request, ownerId: session.ownerId,
         ...(request.condition ? { condition: request.condition, predecessorId: session.lastRootId } : {}),
-        projectRoot: root, cwd: resolve(ctx.cwd), ...(handoff ? { handoff } : {}),
+        projectRoot: root, cwd, ...(handoff ? { handoff } : {}),
+        ...(createdWorkspace ? { workspace: createdWorkspace } : {}),
         ...(focus ? { focus } : {}),
       });
+      createdWorkspace = undefined;
       session.lastRootId = job.id;
       if (handoff) {
         pending = { jobId: job.id, dir, ownerId: session.ownerId, ctx, snapshot: handoff.snapshot, toolSeen: false };
         ctx.abort();
       }
       notify(ctx, `${display(job)} queued (${request.lifetime})${handoff ? '; handoff awaiting settlement' : ''}`);
-      return true;
+      return { job };
     } catch (error) {
-      notify(ctx, error instanceof Error ? error.message : String(error), 'error');
-      return false;
+      let message = error instanceof Error ? error.message : String(error);
+      if (createdWorkspace) {
+        try { if (!deps.cleanupJobWorkspace?.(createdWorkspace)) message += `; retained ${createdWorkspace.projectRoot}`; }
+        catch (cleanupError) { message += `; retained ${createdWorkspace.projectRoot}: ${String(cleanupError)}`; }
+      }
+      notify(ctx, message, 'error');
+      return { error: message };
     }
   }
   async function manage(args: string, ctx: Context) {
@@ -399,6 +442,7 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
     const [verb, id, extra] = args.trim().split(/\s+/);
     const dir = session.dir;
     try {
+      if (verb === 'inbox' && !id) { notify(ctx, inboxAddress?.(ctx) ?? 'File-in not configured', inboxAddress ? 'info' : 'warning'); return; }
       if (verb === 'at7' && id === 'scan') {
         if (extra !== '--all') throw new Error('Usage: /wrk at7 scan --all');
         await scanAt7(ctx, 'all');
@@ -445,7 +489,7 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
           notify(ctx, deps.readJobOutput(dir, resolved) || `No output for ${display(job)}`);
         } else {
           const notices = deps.readNotices(dir, job.ownerId).filter((notice) => notice.jobId === resolved).map((notice) => notice.message);
-          notify(ctx, `${display(job)} ${job.status}${job.condition ? `; ${job.condition} after ${job.predecessorId}` : ''}${job.verdict ? `; verdict ${job.verdict}` : ''}${job.handoff && !job.handoff.ready ? `; handoff blocked: ${job.handoff.reason}` : ''}${job.error ? `; ${job.error}` : ''}${notices.length ? `; ${notices.join('; ')}` : ''}`);
+          notify(ctx, `${display(job)} ${job.status}${job.condition ? `; ${job.condition} after ${job.predecessorId}` : ''}${job.verdict ? `; verdict ${job.verdict}` : ''}${job.handoff && !job.handoff.ready ? `; handoff blocked: ${job.handoff.reason}` : ''}${job.error ? `; ${job.error}` : ''}${job.workspace?.kind === 'source' && !job.workspace.cleaned ? `; source worktree ${job.workspace.projectRoot} (${job.status === 'uncertain' || job.finishedAt ? 'retained' : 'active'})` : ''}${notices.length ? `; ${notices.join('; ')}` : ''}`);
         }
         return;
       }
@@ -453,6 +497,21 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
     } catch (error) { notify(ctx, error instanceof Error ? error.message : String(error), 'error'); }
   }
 
+  pi.registerTool({
+    name: 'wrk_submit',
+    label: 'Submit background job',
+    description: 'Admit exactly one pi-wrk job from a wrk skill request. Pass the raw task argument, including any a:{name, model} selector. This does not execute the task in the foreground.',
+    promptSnippet: 'Submit a pi-wrk background job from an expanded wrk skill request; returns a durable job ID, not completion.',
+    parameters: Type.Object({ input: Type.String({ minLength: 1 }) }),
+    async execute(_callId, { input }, _signal, _onUpdate, ctx) {
+      const { job, error } = await submit('wrk', input, ctx);
+      if (!job) return { content: [{ type: 'text' as const, text: `Admission failed: ${error}` }], details: {}, isError: true };
+      return {
+        content: [{ type: 'text' as const, text: `${display(job)} queued (${job.request.lifetime}); admission only, not worker readiness or completion. Check /wrk status ${job.id}.` }],
+        details: { jobId: job.id, status: job.status },
+      };
+    },
+  });
   pi.registerCommand('&', { description: 'Submit work asynchronously', handler: async (args, ctx) => { await submit('&', args, ctx); } });
   pi.registerCommand('bg', { description: 'Submit to a background agent', handler: async (args, ctx) => { await submit('bg', args, ctx); } });
   for (const condition of ['&&', '||', '~&&', '~||'])
@@ -485,10 +544,12 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
   pi.on('input', async (event, ctx) => {
     if (event.source === 'extension') return { action: 'continue' };
     try {
-      const syntax = parseInput(event.text);
+      // Pi expands skill commands only after input handlers; admit the raw task here.
+      const skill = /^\/skill:wrk(?:\s+([\s\S]*))?$/.exec(event.text);
+      const syntax = skill ? { alias: 'wrk', args: skill[1] ?? '', foreground: '' } : parseInput(event.text);
       if (!syntax) return { action: 'continue' };
       if (event.images?.length) throw new Error('Background input cannot include images');
-      if (!await submit(syntax.alias, syntax.args, ctx, syntax.model)) return { action: 'handled' };
+      if (!(await submit(syntax.alias, syntax.args, ctx, syntax.model)).job) return { action: 'handled' };
       return syntax.foreground ? { action: 'transform', text: syntax.foreground } : { action: 'handled' };
     } catch (error) {
       notify(ctx, error instanceof Error ? error.message : String(error), 'error');
@@ -496,7 +557,7 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
     }
   });
 
-  pi.on('session_start', (_event, ctx) => {
+  pi.on('session_start', (event, ctx) => {
     stopWatch();
     tabs.clear();
     seen.clear();
@@ -527,11 +588,24 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
     }
     for (const entry of journal.values()) if (entry.state === 'pending' && displayedAt7(ctx, entry.jobId)) recordAt7({ ...entry, state: 'delivered' });
     for (const done of btwJobs.values()) done({ error: 'Owning Pi session changed before BTW replied' });
-    if (active) { deps.clearInterval(active.timer); deps.closeOwner(active.dir, active.ownerId); active = undefined; }
-    if (pending) block('Session changed before the foreground settled');
     const dir = deps.storePath(deps.projectRoot(ctx.cwd));
-    const ownerId = deps.newOwnerId();
+    const sessionId = ctx.sessionManager.getSessionId();
+    // Only a reload of this same session can inherit its lease. A quit or a
+    // session change writes a tombstone; a copied/forked transcript cannot
+    // inherit a different session's owner.
+    const leaseEntry = [...ctx.sessionManager.getBranch()].reverse().find(entry => entry.type === 'custom' && entry.customType === 'wrk-owner') as { data?: unknown } | undefined;
+    const previous = leaseEntry?.data as
+      { sessionId?: string; ownerId?: string; dir?: string; closed?: boolean } | undefined;
+    const reuse = event.reason === 'reload' && previous?.sessionId === sessionId && previous.dir === dir && !previous.closed;
+    if (active) {
+      deps.clearInterval(active.timer);
+      if (!reuse) deps.closeOwner(active.dir, active.ownerId);
+      active = undefined;
+    }
+    if (pending) block('Session changed before the foreground settled');
+    const ownerId = reuse ? previous!.ownerId! : deps.newOwnerId();
     deps.touchOwner(dir, ownerId);
+    if (!reuse) pi.appendEntry('wrk-owner', { sessionId, ownerId, dir, closed: false });
     const delivered = new Set<string>();
     const timer = deps.setInterval(() => {
       if (current(ctx)?.ownerId !== ownerId) return;
@@ -572,22 +646,29 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
     }, 5000);
     timer.unref?.();
     active = { sessionId: ctx.sessionManager.getSessionId(), ownerId, dir, timer };
-    // A previous Pi may have exited without shutdown; restart the worker to
-    // reconcile its session-owned jobs even when this session submits no work.
+    // A previous Pi or worker may have exited; resume queued work and reconcile
+    // running jobs even when this session submits nothing new.
     try {
-      const stale = deps.listJobs(dir).find((job: Job) => job.request?.runner === 'btw' && job.status === 'running');
-      if (stale) start(dir, stale, ctx, active.sessionId, ownerId);
-    } catch (error) { notify(ctx, `Could not inspect BTW jobs: ${error instanceof Error ? error.message : String(error)}`, 'error'); }
+      const pendingJob = deps.listJobs(dir).find((job: Job) => ['queued', 'routing', 'running'].includes(job.status));
+      if (pendingJob) start(dir, pendingJob, ctx, active.sessionId, ownerId);
+    } catch (error) { notify(ctx, `Could not inspect pending jobs: ${error instanceof Error ? error.message : String(error)}`, 'error'); }
     turn = undefined;
     pending = undefined;
     ctx.ui.setStatus('wrk', undefined);
   });
-  pi.on('session_shutdown', (_event, ctx) => {
+  pi.on('session_shutdown', (event, ctx) => {
     if (active?.sessionId !== ctx.sessionManager.getSessionId()) return;
     stopWatch();
     tabs.clear();
     for (const done of btwJobs.values()) done({ error: 'Owning Pi session closed before BTW replied' });
-    if (active) { deps.clearInterval(active.timer); deps.closeOwner(active.dir, active.ownerId); active = undefined; }
+    if (active) {
+      deps.clearInterval(active.timer);
+      if (event.reason !== 'reload') {
+        deps.closeOwner(active.dir, active.ownerId);
+        pi.appendEntry('wrk-owner', { sessionId: active.sessionId, ownerId: active.ownerId, dir: active.dir, closed: true });
+      }
+      active = undefined;
+    }
     if (pending) block('Session closed before the foreground settled');
     turn = undefined;
     ctx.ui.setStatus('wrk', undefined);
@@ -657,10 +738,16 @@ export function createExtension(pi: Pi, deps: Dependencies): void {
   });
 }
 
+// Reloads must not reuse a workspace module cached before an API addition.
+export async function loadWorkspaceModule(url = new URL('../src/workspaces.mjs', import.meta.url)) {
+  return loadFreshWorkspace(url);
+}
+
 export default async function extension(pi: ExtensionAPI): Promise<void> {
   const [request, store, worker, workspaces] = await Promise.all([
-    import('../src/request.mjs'), import('../src/store.mjs'), import('../src/worker.mjs'), import('../src/workspaces.mjs'),
+    import('../src/request.mjs'), import('../src/store.mjs'), import('../src/worker.mjs'), loadWorkspaceModule(),
   ]);
+  const inbox = registerFileIn(pi, { projectRoot, storePath: store.storePath, ensureWorker: worker.ensureFileInWorker });
   createExtension(pi, {
     parseRequest: (text, options) => request.parseRequest(text, options) as Request,
     storePath: store.storePath,
@@ -670,7 +757,7 @@ export default async function extension(pi: ExtensionAPI): Promise<void> {
     readJobOutput: store.readJobOutput, appendJobOutput: store.appendJobOutput, readNotices: store.readNotices,
     writeNotice: store.writeNotice, touchOwner: store.touchOwner,
     closeOwner: store.closeOwner, ensureWorker: worker.ensureWorker,
-    projectRoot, setInterval, clearInterval, newOwnerId: randomUUID,
+    projectRoot, selectCheckout, setInterval, clearInterval, newOwnerId: randomUUID,
     zellijSessionName: () => process.env.ZELLIJ_SESSION_NAME,
     zellijPaneId: () => {
       const id = process.env.ZELLIJ_PANE_ID;
@@ -679,7 +766,9 @@ export default async function extension(pi: ExtensionAPI): Promise<void> {
     readZellijTab: readTab,
     readZellijScreen: readTabScreen,
     collectFileMessages,
+    createJobWorkspace: (root, baseCommit) => workspaces.createJobWorkspace(root, baseCommit),
+    cleanupJobWorkspace: space => workspaces.cleanupJobWorkspace(space),
     createAt7Workspace: (root, cwd) => workspaces.createAt7Workspace(root, cwd),
     cleanupAt7Workspace: (root, path, baseCommit) => workspaces.cleanupAt7Workspace(root, path, baseCommit),
-  });
+  }, ctx => inbox.address(ctx));
 }

@@ -1,0 +1,5 @@
+{
+  "host": { "provider": "github-gh" },
+  "paths": { "worktreeDir": ".agents/worktrees" },
+  "workflow": { "stateTracking": "local" }
+}

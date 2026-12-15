@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import YAML from 'yaml';
-import { integrateSwarm } from './workspaces.mjs';
+import { integrateSwarm, cleanupSwarmWorkspaces } from './workspaces.mjs';
 import { formatFocus, normalizeFocus } from './focus.mjs';
 
 const CAP = 1024 * 1024;
@@ -130,14 +130,17 @@ function completed(result) {
 
 function installedDefinitions(cwd) {
   const definitions = {};
-  for (const dir of [join(homedir(), '.pi/agent/agents'), join(cwd, '.pi/agents')]) {
+  for (const dir of [join(homedir(), '.pi/agent/agents'),
+    ...(process.env.PI_CODING_AGENT_DIR ? [join(process.env.PI_CODING_AGENT_DIR, 'agents')] : []),
+    join(cwd, '.pi/agents')]) {
     if (!existsSync(dir)) continue;
     for (const name of readdirSync(dir).filter(n => n.endsWith('.md'))) {
       const source = readFileSync(join(dir, name), 'utf8');
       const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(source);
       if (!match) continue;
       const data = YAML.parse(match[1]);
-      if (typeof data?.name === 'string') definitions[data.name] = { ...data, prompt: match[2] };
+      const agentName = typeof data?.name === 'string' ? data.name : name.slice(0, -3);
+      if (agentName) definitions[agentName] = { ...data, prompt: match[2] };
     }
   }
   return definitions;
@@ -156,7 +159,7 @@ export function createRunners({ piCommand = 'pi', definitions, availableModels, 
     if (options.name && !selected) throw new Error(`unknown agent: ${options.name}`);
     const model = options.model ?? selected?.model ?? options.defaultModel;
     const models = model ? (availableModels ?? installedModels(piCommand)) : availableModels;
-    if (model && !models.includes(model)) throw new Error(`unknown model: ${model}`);
+    if (model && !models.includes(model)) throw new Error(`unknown model: ${model}; use a provider/model from pi --offline --list-models`);
     const args = ['--mode', 'json', '--no-extensions', '--no-session', '--offline'];
     const focus = normalizeFocus(job.focus);
     const env = context.storeDir ? { ...process.env, PI_WRK_STORE: context.storeDir, PI_WRK_JOB_ID: job.id, ...(job.name ? { PI_WRK_JOB_NAME: job.name } : {}) } : undefined;
@@ -226,7 +229,13 @@ export function createRunners({ piCommand = 'pi', definitions, availableModels, 
     if (failures.length) throw new Error(`${kind} child failed or cancelled: ${failures.join('; ')}${spaces ? `; retained integration ${spaces.integration.branch} at ${spaces.integration.projectRoot}; children ${spaces.children.map(c => `${c.branch} at ${c.projectRoot}`).join(', ')}` : ''}`);
     const report = spaces ? integrateSwarm(spaces) : '';
     const summary = await ask(job, context, `Synthesize these independent ${kind} results. Do not claim unfinished work succeeded.\n${results.map(r => r.summary).join('\n---\n')}\n${report}`);
-    return { summary: `${summary}${report ? `\n${report}` : ''}` };
+    if (spaces) {
+      const retained = cleanupSwarmWorkspaces(spaces);
+      const commits = Number(report.match(/commits: (\d+)/)?.[1] ?? 0);
+      const concise = `${commits ? `integration branch ${spaces.integration.branch}` : 'no integration branch (no changes)'}; commits: ${commits}; retained worktrees: ${retained.join(', ') || 'none'}`;
+      return { summary: `${summary}\n${concise}` };
+    }
+    return { summary };
   }
   return {
     agent,
