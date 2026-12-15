@@ -1140,7 +1140,8 @@ test('newly launched responsive legacy successor reports protocol mismatch', asy
   const dir = mkdtempSync(join(tmpdir(), 'wrk-launched-legacy-'));
   const stop = new AbortController();
   const old = runWorker({ storeDir: dir, signal: stop.signal, pollMs: 5 });
-  let child, server, socket;
+  let child, server, socket, launches = 0;
+  const children = [];
   try {
     await until(() => existsSync(join(dir, 'worker.lock')));
     const incumbent = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
@@ -1151,17 +1152,22 @@ test('newly launched responsive legacy successor reports protocol mismatch', asy
     await new Promise((resolveListening, reject) => { server.once('error', reject); server.listen(socket, resolveListening); });
     let error;
     await assert.rejects(ensureWorker(dir, { timeoutMs: 1500, spawnWorker: () => {
+      assert.equal(++launches, 1, 'do not retry with a live successor');
       child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      children.push(child);
       writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify({ pid: child.pid, token, replaces: incumbent.token, protocolVersion: 2, buildId: incumbent.buildId }));
       return child;
     } }), cause => { error = cause; return true; });
+    assert.equal(launches, 1);
     assert.match(error.message, /mismatch: protocol;/);
     assert.match(error.message, /caller expected protocol=3; successor observed protocol=2/);
     assert.equal(existsSync(join(dir, 'worker.handoff')), false);
     assert.equal(existsSync(join(dir, 'worker.lock')), true);
   } finally {
     stop.abort(); await old.catch(() => {});
-    if (child?.exitCode === null && child.signalCode === null) { child.ref(); const closed = once(child, 'close'); child.kill('SIGTERM'); await closed; }
+    for (const launched of children) if (launched.exitCode === null && launched.signalCode === null) {
+      launched.ref(); const closed = once(launched, 'close'); launched.kill('SIGTERM'); await closed;
+    }
     if (server) await new Promise(resolveClosed => server.close(resolveClosed));
     if (socket) rmSync(socket, { force: true });
     rmSync(dir, { recursive: true, force: true });
