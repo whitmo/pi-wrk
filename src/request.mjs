@@ -1,4 +1,5 @@
 import { parseDocument, isMap, isScalar } from 'yaml';
+import { isAbsolute } from 'node:path';
 
 const SELECTORS = { a: ['agent', ['name', 'model']], q: ['queue', ['name']], sh: ['shell', ['command']] };
 const QUEUE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -10,7 +11,7 @@ function removeSeparator(text) {
 function trimNextControl(text, allowFlags = false) {
   const next = text.trimStart();
   const selectorOrRunner = /^(?:[A-Za-z][\w-]*:\{|(?:bg|swarm|council|todo)(?=\s|$))/.test(next);
-  const flag = allowFlags && /^--(?:lifetime|focus)(?=\s|$)/.test(next);
+  const flag = allowFlags && /^--(?:lifetime|focus|cwd)(?=\s|$)/.test(next);
   return next !== text && (selectorOrRunner || flag) ? next : text;
 }
 
@@ -62,20 +63,21 @@ export function parseRequest(text, { alias = '&' } = {}) {
   let lifetime = 'session', runner = alias === 'bg' || condition.condition ? 'agent' : 'router';
   let options = {}, queue = null, source = text;
   const flags = {};
-  while (/^--(?:lifetime|focus)(?=\s|$)/.test(source)) {
-    const match = /^--(lifetime|focus)\s+(\S+)(?=\s|$)/.exec(source);
-    if (!match) throw new Error('invalid lifetime or focus');
+  while (/^--(?:lifetime|focus|cwd)(?=\s|$)/.test(source)) {
+    const match = /^--(lifetime|focus|cwd)\s+(\S+)(?=\s|$)/.exec(source);
+    if (!match) throw new Error('invalid lifetime, focus or cwd');
     const [, flag, value] = match;
-    if (flags[flag] || !(flag === 'focus' ? ['context', 'active', 'none'] : ['session', 'independent']).includes(value))
+    if (flags[flag] || !(flag === 'cwd' ? isAbsolute(value) : flag === 'focus' ? ['context', 'active', 'none'].includes(value) : ['session', 'independent'].includes(value)))
       throw new Error(`invalid or duplicate ${flag}`);
     flags[flag] = value;
     source = removeControlSeparator(source.slice(match[0].length));
   }
   lifetime = flags.lifetime ?? lifetime;
   const focus = flags.focus ? { focusMode: flags.focus } : {};
+  const cwd = flags.cwd ? { cwd: flags.cwd } : {};
   if (!source.trim()) {
     if (alias === 'wrk' || condition.condition) throw new Error('empty conditional task');
-    return { runner: 'agent', prompt: '', options, queue, lifetime, handoff: true, ...focus };
+    return { runner: 'agent', prompt: '', options, queue, lifetime, handoff: true, ...focus, ...cwd };
   }
   // The prefix is the only control surface. The remainder is opaque user text.
   if (/^[A-Za-z][\w-]*:\{/.test(source) && !/^(?:a|q|sh):\{/.test(source))
@@ -109,5 +111,5 @@ export function parseRequest(text, { alias = '&' } = {}) {
   if (!source.trim() && runner !== 'todo' && !(runner === 'shell' && options.command))
     throw new Error('empty explicit task');
   if (runner === 'shell' && flags.focus && flags.focus !== 'none') throw new Error('focus is not supported for shell jobs');
-  return { runner, prompt: source, options, queue, lifetime, handoff: false, ...focus, ...condition };
+  return { runner, prompt: source, options, queue, lifetime, handoff: false, ...focus, ...cwd, ...condition };
 }

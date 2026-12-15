@@ -17,6 +17,13 @@ settings or reload a running session.
 
 ## Commands
 
+- `/wrk inbox`: show this session's named Markdown mailbox and live FIFO,
+  plus the `general` broadcast paths. Use the bundled `send-to-pi` helper
+  for durable handoffs; see [file-in operations](docs/devops/file-in.md).
+- `/skill:wrk <task>`: admit the raw task before skill expansion; if the
+  skill arrives already expanded, the agent calls `wrk_submit` with its task.
+  A receipt contains a durable job ID, not a completion result. An admission
+  error means no job was created; do not submit the same task again blindly.
 - `/bg <prompt>` or `/& bg <prompt>`: use a background agent.
 - `/& <prompt>` or `/wrk <prompt>`: route to an agent, council or swarm.
 - `/& a:{name: ari, model: provider/model} <prompt>`: explicit agent/model;
@@ -26,9 +33,19 @@ settings or reload a running session.
   An agent or shell selector can follow the queue selector.
 - `/& council <prompt>` and `/& swarm <prompt>`: bounded two-child work,
   followed by synthesis. Council children use read-only tools. Swarm requires
-  a clean Git checkout; children commit on separate worktree branches and
-  one integration worktree combines their commits. The submitting checkout
-  stays unchanged. Conflicts and all worktrees are retained for inspection.
+  a clean Git checkout. Without `--cwd`, the launcher uses a unique clean
+  worktree matching the active focus, or creates a job-owned one from a clear
+  Git HEAD. When multiple checkouts fit or the source is dirty, it asks before
+  omitting uncommitted changes. `/& --cwd /absolute/path/to/worktree swarm
+  <prompt>` and `/bg --cwd /absolute/path/to/worktree <prompt>` remain explicit
+  overrides; a dirty selected checkout still fails for swarm. Children commit
+  on separate worktree branches and an integration branch combines their
+  commits. The submitting checkout stays unchanged. Clean generated worktrees
+  are removed after successful synthesis, with committed branches preserved;
+  failed swarms and dirty or conflicted worktrees are retained for inspection.
+  Job-owned clean source worktrees are also removed after verified settlement.
+  Ignored outputs count as dirty and are retained. Swarm children are created
+  alongside disposable source worktrees, never inside them.
   The planner must return exactly two nonempty JSON strings (for example,
   `["Assess security", "Assess maintainability"]`), not objects. An invalid
   shape gets one corrective planning call before any children or workspaces;
@@ -102,9 +119,18 @@ if the owner is absent. This is one-way delivery, not a reply channel.
 New jobs get unique `verb.noun.digit` names from
 `docs/sorted_short_words.csv`; unnamed worker agents inherit their job's
 name. Explicit agent definitions such as `a:{name: ari}` are unaffected.
-After reloading a new pi-wrk release, an older live worker is not reused or
-stopped automatically: wait for its jobs to drain, stop the old worker, then
-retry submission. This avoids interrupting active work.
+On a compatible worker-code update, admission starts a replacement and waits
+for its readiness before handing queued and new root jobs to it. The previous
+worker finishes active work (including workflow children) and exits after
+its drain; running jobs are never replayed. Named queues and scheduler slots
+are shared across generations. If replacement startup fails, pi-wrk reports
+`worker.log`, retries only confirmed-dead attempts a bounded number of times,
+and leaves the old worker serving. If its ownership cannot be verified, retry
+manually rather than killing a live worker. A pre-upgrade protocol-2/token-only
+worker cannot safely hand off: let its jobs drain, stop it by an operator-safe
+procedure, then retry. The first upgrade from that version is **not** seamless.
+A Pi extension reload preserves the same session's job lease; quitting or
+switching sessions still closes session-owned jobs.
 
 The default `session` lifetime ends with the submitting session's lease,
 including queued work. Prefix a request with `--lifetime independent` to

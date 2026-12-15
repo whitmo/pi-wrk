@@ -154,7 +154,7 @@ export function storePath(projectRoot) {
   return join(resolve(projectRoot), '.agents', 'wrk');
 }
 
-export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, handoff, parentId, focus, predecessorId, condition, name, initialStatus = 'queued' } = {}) {
+export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, handoff, parentId, focus, predecessorId, condition, workspace, name, initialStatus = 'queued' } = {}) {
   ownerId(owner);
   if (name !== undefined && (typeof name !== 'string' || !NAME.test(name))) throw new Error('invalid work-item name');
   const parent = parentId !== undefined ? existingJob(storeDir, jobId(parentId)) : undefined;
@@ -172,6 +172,7 @@ export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, 
       typeof request.prompt !== 'string' || !['session', 'independent'].includes(request.lifetime))
     throw new Error('invalid request');
   if (handoff !== undefined) safeData(handoff);
+  if (workspace !== undefined) safeData(workspace);
   if (initialStatus !== 'queued' && !(initialStatus === 'running' && request.runner === 'btw' && condition === undefined)) {
     throw new Error('invalid initial status for runner');
   }
@@ -193,6 +194,7 @@ export function admitJob(storeDir, { request, ownerId: owner, projectRoot, cwd, 
       status: initialStatus, createdAt: now, admittedAtNs: process.hrtime.bigint().toString(), updatedAt: now };
     if (name !== undefined) job.name = name;
     if (focus !== undefined) job.focus = focus;
+    if (workspace !== undefined) job.workspace = workspace;
     if (handoff !== undefined) job.handoff = handoff;
     if (parentId !== undefined) job.parentId = parentId;
     if (condition !== undefined) { job.condition = condition; job.predecessorId = predecessorId; }
@@ -255,7 +257,7 @@ export function listWorkerJobs(storeDir) {
       const job = existingJob(storeDir, id);
       if (!WORKER_STATUSES.has(job.status)) throw new Error(`corrupt job status: ${id}`);
       return job;
-    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+    }).sort(newestFirst);
 }
 
 const sleep = new Int32Array(new SharedArrayBuffer(4));
@@ -287,6 +289,60 @@ export function claimQueuedJob(storeDir, id, { leaseMs = 15000, startStatus = 'r
     const next = { ...storedJob, status: startStatus, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     atomic(location(storeDir, 'jobs', `${id}.yaml`), next);
     return next;
+  });
+}
+
+// Serialize cross-generation scheduling decisions, not just per-job claims.
+// A replacement and draining worker must see the same active queues and slots.
+function withScheduler(storeDir, action) {
+  const gate = join(base(storeDir), 'scheduler.lock');
+  let fd;
+  for (let tries = 0; tries < 2000; tries++) {
+    try { fd = openSync(gate, 'wx', 0o600); writeFileSync(fd, `${process.pid}\n`); break; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      // Never steal a live process's scheduling decision, even when slow.
+      const pid = Number(readPrivate(gate)?.toString().trim());
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        try { process.kill(pid, 0); } catch (problem) {
+          if (problem.code === 'ESRCH') { try { unlinkSync(gate); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+        }
+      }
+      Atomics.wait(sleep, 0, 0, 5);
+    }
+  }
+  if (fd === undefined) throw new Error('scheduler locked; retry later');
+  try { return action(); }
+  finally { closeSync(fd); unlinkSync(gate); }
+}
+
+export function reacquireSchedulerSlot(storeDir, id, concurrency) {
+  return withScheduler(storeDir, () => {
+    const jobs = listWorkerJobs(storeDir);
+    const current = existingJob(storeDir, id);
+    if (!['running', 'routing'].includes(current.status)) return false;
+    if (jobs.filter(job => job.id !== id && job.request.runner !== 'btw' &&
+      ['running', 'routing'].includes(job.status) && !job.waitingForChild).length >= concurrency) return false;
+    updateJob(storeDir, id, { waitingForChild: false });
+    return true;
+  });
+}
+
+export function claimScheduledJob(storeDir, id, { leaseMs = 15000, startStatus = 'running', concurrency = 3 } = {}) {
+  jobId(id);
+  return withScheduler(storeDir, () => {
+    const jobs = listWorkerJobs(storeDir);
+    if (jobs.some(job => job.status === 'uncertain')) return null;
+    const candidate = existingJob(storeDir, id);
+    if (candidate.status !== 'queued') return null;
+    const active = jobs.filter(job => job.request.runner !== 'btw' && ['running', 'routing'].includes(job.status));
+    if (active.filter(job => !job.waitingForChild).length >= concurrency) return null;
+    if (candidate.request.queue && active.some(job => job.request.queue === candidate.request.queue)) return null;
+    if (candidate.parentId) {
+      const parent = existingJob(storeDir, candidate.parentId);
+      if (!['running', 'routing'].includes(parent.status)) return null;
+    }
+    return claimQueuedJob(storeDir, id, { leaseMs, startStatus });
   });
 }
 
