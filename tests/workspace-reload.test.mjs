@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, cpSync, symlinkSync, readFileSync, readdirSync, existsSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, cpSync, symlinkSync, readFileSync, readdirSync, existsSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -43,6 +43,7 @@ function piHarness(root, branch) {
   };
   const pi = {
     on: (name, handler) => { const handlers = events.get(name) ?? []; handlers.push(handler); events.set(name, handlers); },
+    getSessionName: () => 'fixture-session',
     registerCommand: (name, config) => commands.set(name, config.handler), registerTool: () => {},
     events: { on: () => {}, emit: () => {} }, sendUserMessage: () => {}, sendMessage: () => {},
     appendEntry: (customType, data) => branch.push({ id: `entry-${branch.length}`, type: 'custom', customType, data }),
@@ -54,15 +55,20 @@ function piHarness(root, branch) {
   };
 }
 
-function stopFixtureWorker(dir) {
-  for (const name of ['worker.next.lock', 'worker.lock']) {
-    const owner = lock(dir, name);
-    if (!owner?.pid || !Number.isSafeInteger(owner.pid)) continue;
-    try {
-      const command = execFileSync('ps', ['-p', String(owner.pid), '-o', 'command='], { encoding: 'utf8' });
-      if (command.includes(join(dir, '..', '..', 'bin', 'pi-wrk.mjs')) || command.includes('pi-wrk.mjs') && command.includes(dir)) process.kill(owner.pid, 'SIGTERM');
-    } catch { /* already exited */ }
+async function stopFixtureWorker(dir, root) {
+  const pids = new Set(['worker.next.lock', 'worker.lock'].map(name => lock(dir, name)?.pid).filter(Number.isSafeInteger));
+  for (const pid of pids) {
+    let command;
+    try { command = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }); }
+    catch (error) { if (error.status === 1) continue; throw error; }
+    if (!command.includes(join(root, 'bin/pi-wrk.mjs')) || !command.includes(dir))
+      throw new Error(`refusing to signal PID ${pid}: not a fixture worker`);
+    process.kill(pid, 'SIGTERM');
   }
+  await until(() => [...pids].every(pid => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+  }), 5000);
 }
 
 
@@ -80,29 +86,40 @@ test('extension loads updated workspace API after a module was already cached', 
 });
 
 test('Pi reload uses current fixture worker build and preserves each admission', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'wrk-extension-fixture-'));
+  const enclosing = mkdtempSync(join(tmpdir(), 'wrk-extension-enclosing-'));
+  const root = join(enclosing, 'fixture');
+  const dir = join(root, '.agents', 'wrk');
+  let active;
+  t.after(async () => {
+    try {
+      if (active) await active.event('session_shutdown', { reason: 'quit' });
+      await stopFixtureWorker(dir, root);
+    } finally { rmSync(enclosing, { recursive: true, force: true }); }
+  });
+  mkdirSync(join(enclosing, '.git'));
+  mkdirSync(join(root, '.git'), { recursive: true });
   const source = new URL('../', import.meta.url);
   for (const path of ['src', 'bin', 'extensions']) cpSync(new URL(path, source), join(root, path), { recursive: true });
   cpSync(new URL('../docs/sorted_short_words.csv', import.meta.url), join(root, 'docs/sorted_short_words.csv'), { recursive: true });
   cpSync(new URL('../package.json', import.meta.url), join(root, 'package.json'));
   symlinkSync(resolve('node_modules'), join(root, 'node_modules'), 'dir');
-  const dir = join(root, '.agents', 'wrk');
-  t.after(async () => {
-    stopFixtureWorker(dir);
-    await until(() => ['worker.lock', 'worker.next.lock'].every(name => !lock(dir, name)), 5000).catch(() => {});
-    rmSync(root, { recursive: true, force: true });
-  });
   const { default: extension } = await createJiti(import.meta.url).import(join(root, 'extensions/index.ts'));
   const { listJobs } = await import(pathToFileURL(join(root, 'src/store.mjs')).href);
+  const { ensureFileInWorker } = await import(pathToFileURL(join(root, 'src/worker.mjs')).href);
   const branch = [];
   const load = async reason => {
     const h = piHarness(root, branch);
     await extension(h.pi);
     await h.event('session_start', { reason });
+    active = h;
+    if (reason === 'start') await ensureFileInWorker(dir);
+    const owner = await until(() => lock(dir));
+    if (reason === 'start') assert.equal(owner.buildId, fixtureBuild(root));
+    assert.equal(h.notices.some(note => note.type === 'error'), false, JSON.stringify(h.notices));
     return h;
   };
   const submit = async (h, letter) => {
-    const shell = `printf '${letter}\\n' >> ${join(root, 'executions')}`;
+    const shell = `printf '${letter}\\n' >> ./executions`;
     await h.command('bg', `sh:{command: ${JSON.stringify(shell)}}`);
     try { return await until(() => listJobs(dir).find(job => job.request?.options?.command === shell && job.status === 'succeeded')); }
     catch (error) { throw new Error(`${error.message}; notices=${JSON.stringify(h.notices)} jobs=${JSON.stringify(listJobs(dir))} log=${existsSync(join(dir, 'worker.log')) ? readFileSync(join(dir, 'worker.log'), 'utf8') : ''}`); }
@@ -114,6 +131,7 @@ test('Pi reload uses current fixture worker build and preserves each admission',
   appendFileSync(join(root, 'src/worker.mjs'), '\n// fixture build B\n');
   await h.event('session_shutdown', { reason: 'reload' });
   h = await load('reload');
+  assert.equal(lock(dir).token, first.token);
   const b = await submit(h, 'B');
   const next = await until(() => { const owner = lock(dir); return owner?.token !== first.token && owner; });
   assert.equal(next.replaces, first.token);
