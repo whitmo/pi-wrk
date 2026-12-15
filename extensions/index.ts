@@ -674,7 +674,7 @@ export function createExtension(pi: Pi, deps: Dependencies, inboxAddress?: (ctx:
     ctx.ui.setStatus('wrk', undefined);
   });
   pi.on('before_agent_start', async (event, ctx) => {
-    turn = { sessionId: ctx.sessionManager.getSessionId(), prompt: event.prompt, toolSeen: false };
+    turn = { sessionId: ctx.sessionManager.getSessionId(), prompt: 'prompt' in event ? event.prompt : '', toolSeen: false };
     await scanAt7(ctx, 'changed');
   });
   function namedTab(command: string, action: 'new-tab' | 'go-to-tab-name') {
