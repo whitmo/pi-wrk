@@ -1272,6 +1272,33 @@ test('present incumbent with null token refuses unverified ownership', async () 
   }
 });
 
+test('responsive pending without incumbent is not verified service even with matching build', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-pending-unpromoted-'));
+  const original = await fixtureIdentity(dir);
+  const prefix = join('/tmp', `pi-wrk-${process.getuid()}`, createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32));
+  try {
+    for (const protocolVersion of [2, 3]) {
+      const token = protocolVersion === 2 ? 'legacy-pending' : randomUUID();
+      const socket = `${prefix}${protocolVersion === 3 ? `-${token}` : ''}.sock`;
+      const server = createServer(connection => connection.end(`${token}\n`));
+      try {
+        server.listen(socket); await once(server, 'listening');
+        const lock = YAML.stringify({ ...original, pid: process.pid, token, replaces: randomUUID(), protocolVersion });
+        writeFileSync(join(dir, 'worker.next.lock'), lock);
+        let launches = 0;
+        await assert.rejects(ensureWorker(dir, { spawnWorker: () => { launches++; throw new Error('third scheduler'); } }),
+          protocolVersion === 2 ? /mismatch: protocol;/ : /serving.*unverified|serving.*unknown/i);
+        assert.equal(launches, 0);
+        assert.equal(readFileSync(join(dir, 'worker.next.lock'), 'utf8'), lock);
+        assert.equal(existsSync(join(dir, 'worker.lock')), false);
+      } finally {
+        if (server.listening) await new Promise(resolveClosed => server.close(resolveClosed));
+        rmSync(socket, { force: true });
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('responsive pending successor without incumbent reports unknown ownership, not service', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-pending-no-incumbent-'));
   const token = randomUUID();

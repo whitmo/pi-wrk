@@ -121,8 +121,8 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     }
     if (pending && (!old || workerDefinitelyDead(old))) {
       if (await ping(storeDir, pending)) {
-        if (pending.buildId !== buildId) throw replacementIdentityError(null, pending);
-        if (!old) return; // Promotion is in progress; do not start a third scheduler.
+        if (pending.protocolVersion !== protocolVersion || pending.buildId !== buildId) throw replacementIdentityError(null, pending);
+        throw new Error('pending worker responsive but serving ownership unverified');
       }
       if (!workerDefinitelyDead(pending)) throw new Error('replacement owner unresponsive; cannot prove it is dead');
     }
