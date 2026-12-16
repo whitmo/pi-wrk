@@ -119,7 +119,8 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
   const attempts = [];
   for (let attempt = 0; attempt <= retries; attempt++) {
     const old = identity(storeDir);
-    if (old?.protocolVersion === protocolVersion && old.buildId === buildId && await ping(storeDir, old)) return;
+    const incumbentCompatible = old?.protocolVersion === protocolVersion && old.buildId === buildId;
+    if (incumbentCompatible && await ping(storeDir, old)) return;
     const pending = checkedPendingIdentity(storeDir);
     if (pending && (!old || workerDefinitelyDead(old))) {
       if (await ping(storeDir, pending)) {
@@ -128,9 +129,8 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       }
       if (!workerDefinitelyDead(pending)) throw new Error('replacement owner unresponsive; cannot prove it is dead');
     }
-    if (old && await ping(storeDir, old)) {
+    if (old && !incumbentCompatible && await ping(storeDir, old)) {
       if (old.protocolVersion !== protocolVersion) throw incompatibleWorker();
-      if (old.buildId === buildId) return;
       const next = nextIdentity(storeDir);
       if (next && await ping(storeDir, next)) {
         if (next.protocolVersion !== protocolVersion || next.replaces !== old.token) throw replacementIdentityError(old, next);

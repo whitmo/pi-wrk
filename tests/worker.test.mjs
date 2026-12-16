@@ -1196,6 +1196,26 @@ test('unreadable pending arriving on final prelaunch ping refuses launch', async
   }
 });
 
+test('unresponsive compatible incumbent is probed once before refusing ownership', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-unresponsive-compatible-'));
+  let server, socket;
+  try {
+    const owner = await fixtureIdentity(dir);
+    writeFileSync(join(dir, 'worker.lock'), YAML.stringify(owner));
+    socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${owner.token}.sock`);
+    let connections = 0, launches = 0;
+    server = createServer(() => { connections++; });
+    server.listen(socket); await once(server, 'listening');
+    await assert.rejects(ensureWorker(dir, { spawnWorker: () => { launches++; throw new Error('unsafe launch'); } }), /cannot prove owner dead/);
+    assert.equal(connections, 1);
+    assert.equal(launches, 0);
+  } finally {
+    if (server?.listening) await new Promise(resolveClosed => server.close(resolveClosed));
+    if (socket) rmSync(socket, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('malformed incumbent tokens cannot prove ownership', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-malformed-owner-'));
   const socketDir = join('/tmp', `pi-wrk-${process.getuid()}`);
