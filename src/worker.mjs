@@ -104,8 +104,10 @@ function replacementIdentityError(incumbent, successor) {
   return new Error(`replacement identity mismatch: ${differences.join(', ')}; incumbent token=${token(incumbentToken)}; successor replaces=${token(successor?.replaces)}; caller expected protocol=${protocol(protocolVersion)}; successor observed protocol=${protocol(successor?.protocolVersion)}; caller expected build=${build(buildId)}; successor observed build=${build(successor?.buildId)}`);
 }
 
-function startupBuildError(owner) {
-  return new Error(`worker startup identity mismatch: build; caller expected build=${build(buildId)}; observed build=${build(owner?.buildId)}`);
+function checkStartupIdentity(owner) {
+  if (owner.protocolVersion !== protocolVersion) throw incompatibleWorker();
+  if (owner.buildId !== buildId)
+    throw new Error(`worker startup identity mismatch: build; caller expected build=${build(buildId)}; observed build=${build(owner.buildId)}`);
 }
 
 export async function ensureWorker(storeDir, { workerCommand = process.execPath, timeoutMs = 15000, spawnWorker = spawn, retries = 2 } = {}) {
@@ -174,15 +176,11 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       if (spawnError) { attempts.push(`spawn failed: ${spawnError.message}`); break; }
       const current = replacement ? nextIdentity(storeDir) : identity(storeDir);
       if (current && await ping(storeDir, current, 100)) {
-        if (current.protocolVersion !== protocolVersion) {
-          if (replacement) throw replacementIdentityError(old, current);
-          throw incompatibleWorker();
-        }
-        if (!replacement && current.buildId !== buildId) throw startupBuildError(current);
         if (replacement) {
-          if (current.replaces !== replacement || current.buildId !== buildId) throw replacementIdentityError(old, current);
+          if (current.protocolVersion !== protocolVersion || current.replaces !== replacement || current.buildId !== buildId)
+            throw replacementIdentityError(old, current);
           if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
-        }
+        } else checkStartupIdentity(current);
         return;
       }
       if (child.exitCode !== null || child.signalCode !== null) { attempts.push(`worker exited during startup: ${child.exitCode ?? child.signalCode}`); break; }
@@ -196,10 +194,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     const candidate = replacement ? nextIdentity(storeDir) : identity(storeDir);
     if (candidate) {
       const responsive = await ping(storeDir, candidate);
-      if (responsive && !replacement) {
-        if (candidate.protocolVersion !== protocolVersion) throw incompatibleWorker();
-        if (candidate.buildId !== buildId) throw startupBuildError(candidate);
-      }
+      if (responsive && !replacement) checkStartupIdentity(candidate);
       if (!responsive && !workerDefinitelyDead(candidate))
         throw new Error(`worker startup failed, owner unverified; ${attempts.join('; ')}; see worker.log`);
     }
