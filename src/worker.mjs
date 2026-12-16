@@ -78,11 +78,16 @@ const ping = async (storeDir, owner, timeoutMs) => {
 const nextIdentity = storeDir => {
   try { return YAML.parse(readFileSync(join(storeDir, 'worker.next.lock'), 'utf8')); } catch { return null; }
 };
-const pendingEntryExists = storeDir => {
-  try { lstatSync(join(storeDir, 'worker.next.lock')); return true; }
-  catch (error) { if (error.code === 'ENOENT') return false; throw new Error('pending worker owner unknown; cannot inspect lock', { cause: error }); }
+const checkedPendingIdentity = storeDir => {
+  const pending = nextIdentity(storeDir);
+  if (pending) return pending;
+  try { lstatSync(join(storeDir, 'worker.next.lock')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error('pending worker owner unknown; cannot inspect lock', { cause: error });
+  }
+  throw new Error('pending worker owner unknown; cannot read lock');
 };
-const unreadablePending = storeDir => !nextIdentity(storeDir) && pendingEntryExists(storeDir);
 
 // Lock values are untrusted: only fixed-format identities may appear in errors.
 function replacementIdentityError(incumbent, successor) {
@@ -114,11 +119,8 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
   const attempts = [];
   for (let attempt = 0; attempt <= retries; attempt++) {
     const old = identity(storeDir);
-    const pending = nextIdentity(storeDir);
-    if (!pending && pendingEntryExists(storeDir)) {
-      if (old?.protocolVersion === protocolVersion && old.buildId === buildId && await ping(storeDir, old)) return;
-      throw new Error('pending worker owner unknown; cannot read lock');
-    }
+    if (old?.protocolVersion === protocolVersion && old.buildId === buildId && await ping(storeDir, old)) return;
+    const pending = checkedPendingIdentity(storeDir);
     if (pending && (!old || workerDefinitelyDead(old))) {
       if (await ping(storeDir, pending)) {
         if (pending.protocolVersion !== protocolVersion || pending.buildId !== buildId) throw replacementIdentityError(null, pending);
@@ -157,7 +159,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     const replacement = old && await ping(storeDir, old) ? old.token : null;
-    if (unreadablePending(storeDir)) throw new Error('pending worker owner unknown; cannot read lock');
+    checkedPendingIdentity(storeDir);
     let child, spawnError;
     try { child = launch(replacement); child.once('error', error => { spawnError = error; }); }
     catch (error) { attempts.push(errorText(error)); continue; }
