@@ -92,9 +92,7 @@ const ping = async (storeDir, owner, timeoutMs) => {
   const response = await ask(storeDir, owner, 'ping', timeoutMs);
   return response !== null && response === owner.token;
 };
-const nextIdentity = storeDir => {
-  try { return YAML.parse(readFileSync(join(storeDir, 'worker.next.lock'), 'utf8')); } catch { return null; }
-};
+const nextIdentity = storeDir => lifecycleIdentity(storeDir, 'worker.next.lock', 'pending worker');
 function pendingIdentity(storeDir, strict = false) {
   const path = join(storeDir, 'worker.next.lock');
   try {
@@ -261,6 +259,12 @@ async function ownWorker(storeDir, replaces) {
   const token = randomUUID();
   const sock = socketPath(storeDir, token);
   const reclaim = join(storeDir, 'worker.reclaim.lock');
+  const staging = join(storeDir, `worker.${token}.stage`);
+  const owned = (name) => {
+    try { return lifecycleIdentity(storeDir, name, name === lockName ? 'worker' : 'pending worker')?.token === token; }
+    catch { return false; } // Unknown ownership never authorizes unlink.
+  };
+  const removeOwned = name => { if (owned(name)) unlinkSync(join(storeDir, name)); };
   for (;;) {
     try {
       const fd = openSync(lock, 'wx', 0o600);
@@ -321,22 +325,30 @@ async function ownWorker(storeDir, replaces) {
     setTimeout(() => { if (!requested && !connection.destroyed) connection.end(`${token}\n`); }, 10).unref();
   });
   try { await new Promise((ok, fail) => server.once('error', fail).listen(sock, ok)); }
-  catch (error) { if ((replaces ? nextIdentity(storeDir) : identity(storeDir))?.token === token) unlinkSync(lock); throw error; }
+  catch (error) { try { removeOwned(replaces ? 'worker.next.lock' : lockName); } catch { /* preserve listen failure */ } throw error; }
   let promoted = false;
   const release = async () => {
-    await new Promise(ok => server.close(ok));
-    try { unlinkSync(sock); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if ((replaces ? nextIdentity(storeDir) : identity(storeDir))?.token === token) unlinkSync(lock);
-    if (promoted && identity(storeDir)?.token === token) unlinkSync(join(storeDir, lockName));
+    let failure;
+    const attempt = fn => { try { fn(); } catch (error) { failure ??= error; } };
+    try { await new Promise(ok => server.close(ok)); } catch (error) { failure ??= error; }
+    attempt(() => { try { unlinkSync(sock); } catch (error) { if (error.code !== 'ENOENT') throw error; } });
+    attempt(() => removeOwned(replaces ? 'worker.next.lock' : lockName));
+    if (promoted) attempt(() => removeOwned(lockName));
+    attempt(() => { try { unlinkSync(staging); } catch (error) { if (error.code !== 'ENOENT') throw error; } });
+    if (failure) throw failure;
   };
   const promote = () => {
     if (!replaces || promoted) return;
-    try { linkSync(lock, join(storeDir, lockName)); }
+    if (nextIdentity(storeDir)?.token !== token) throw new Error('pending worker owner unknown; cannot promote');
+    const fd = openSync(staging, 'wx', 0o600);
+    try { writeFileSync(fd, YAML.stringify({ pid: process.pid, token, protocolVersion, buildId, replaces, startedAt: Date.now() })); }
+    finally { closeSync(fd); }
+    try { linkSync(staging, join(storeDir, lockName)); }
     catch (error) { if (error.code !== 'EEXIST' || identity(storeDir)?.token !== token) throw error; }
     promoted = true;
     if (nextIdentity(storeDir)?.token === token) unlinkSync(lock);
   };
-  return { release, promote, token, get draining() { return draining; }, resume() { draining = false; } };
+  return { release, promote, token, get promoted() { return promoted; }, get draining() { return draining; }, resume() { draining = false; } };
 }
 
 export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concurrency = 3, runners, store, signal, replaces } = {}) {
@@ -449,6 +461,7 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
     });
     return true;
   }
+  let primaryFailure;
   try {
     if (replaces) {
       // Never recover or replay the previous generation's live runners.
@@ -472,7 +485,9 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
         try { fileIn.poll(); } catch (error) { console.error(`file-in poll failed: ${error}`); }
       } else if (fileIn) { fileIn.close(); fileIn = undefined; }
       if (ownership?.draining) {
-        const next = nextIdentity(storeDir);
+        let next;
+        try { next = nextIdentity(storeDir); }
+        catch { await delay(pollMs); continue; } // Keep active runners and drain state intact.
         if (next && workerDefinitelyDead(next)) {
           // Only a proven-dead replacement permits resuming old admissions.
           ownership.resume();
@@ -482,9 +497,28 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
               notice(update(job.id, { status: 'uncertain', error: 'replacement lost its active runner; operator resolution required' }));
         }
       }
-      if (replaces && !identity(storeDir)) ownership.promote();
-      if (replaces && identity(storeDir)?.token === replaces && !await ping(storeDir, identity(storeDir), 100)) {
-        if (workerDefinitelyDead(identity(storeDir))) throw new Error('old worker lost during drain; replacement must stop before scheduling further work');
+      if (replaces) {
+        let pending;
+        try { pending = nextIdentity(storeDir); }
+        catch { await delay(pollMs); continue; } // Do not admit or abort active work.
+        if (!ownership.promoted && pending?.token !== ownership.token) {
+          await delay(pollMs); continue;
+        }
+        if (!identity(storeDir)) {
+          try { ownership.promote(); }
+          catch (error) { if (!/pending worker owner unknown/.test(error.message)) throw error; await delay(pollMs); continue; }
+        }
+        try {
+          if (identity(storeDir)?.token !== ownership.token && identity(storeDir)?.token !== replaces) {
+            await delay(pollMs); continue;
+          }
+        } catch { await delay(pollMs); continue; }
+      }
+      let current;
+      try { current = replaces ? identity(storeDir) : null; }
+      catch { await delay(pollMs); continue; }
+      if (replaces && current?.token === replaces && !await ping(storeDir, current, 100)) {
+        if (workerDefinitelyDead(current)) throw new Error('old worker lost during drain; replacement must stop before scheduling further work');
         // An unresponsive but live incumbent is not evidence its runners ended.
         await delay(pollMs);
         continue;
@@ -534,8 +568,13 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
     for (const controller of active.values()) controller.abort();
     await Promise.allSettled([...promises]);
   } catch (error) {
+    primaryFailure = error;
     for (const controller of active.values()) controller.abort();
     await Promise.allSettled([...promises]);
     throw error;
-  } finally { fileIn?.close(); await ownership?.release(); }
+  } finally {
+    fileIn?.close();
+    try { await ownership?.release(); }
+    catch (error) { if (!primaryFailure) throw error; console.error(`worker cleanup failed: ${errorText(error)}`); }
+  }
 }
