@@ -90,11 +90,11 @@ const checkedPendingIdentity = storeDir => {
 };
 
 // Lock values are untrusted: only fixed-format identities may appear in errors.
+const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
+const build = value => display(value, /^[0-9a-f]{64}$/i);
 function replacementIdentityError(incumbent, successor) {
   const incumbentToken = incumbent?.token;
-  const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
   const token = value => display(value, uuidToken);
-  const build = value => display(value, /^[0-9a-f]{64}$/i);
   const protocol = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'unknown';
   const differences = [
     ...(incumbent && successor?.replaces !== incumbentToken ? ['ownership'] : []),
@@ -102,6 +102,12 @@ function replacementIdentityError(incumbent, successor) {
     ...(successor?.buildId !== buildId ? ['build'] : []),
   ];
   return new Error(`replacement identity mismatch: ${differences.join(', ')}; incumbent token=${token(incumbentToken)}; successor replaces=${token(successor?.replaces)}; caller expected protocol=${protocol(protocolVersion)}; successor observed protocol=${protocol(successor?.protocolVersion)}; caller expected build=${build(buildId)}; successor observed build=${build(successor?.buildId)}`);
+}
+
+function checkStartupIdentity(owner) {
+  if (owner.protocolVersion !== protocolVersion) throw incompatibleWorker();
+  if (owner.buildId !== buildId)
+    throw new Error(`worker startup identity mismatch: build; caller expected build=${build(buildId)}; observed build=${build(owner.buildId)}`);
 }
 
 export async function ensureWorker(storeDir, { workerCommand = process.execPath, timeoutMs = 15000, spawnWorker = spawn, retries = 2 } = {}) {
@@ -170,14 +176,11 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       if (spawnError) { attempts.push(`spawn failed: ${spawnError.message}`); break; }
       const current = replacement ? nextIdentity(storeDir) : identity(storeDir);
       if (current && await ping(storeDir, current, 100)) {
-        if (current.protocolVersion !== protocolVersion) {
-          if (replacement) throw replacementIdentityError(old, current);
-          throw incompatibleWorker();
-        }
         if (replacement) {
-          if (current.replaces !== replacement || current.buildId !== buildId) throw replacementIdentityError(old, current);
+          if (current.protocolVersion !== protocolVersion || current.replaces !== replacement || current.buildId !== buildId)
+            throw replacementIdentityError(old, current);
           if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
-        }
+        } else checkStartupIdentity(current);
         return;
       }
       if (child.exitCode !== null || child.signalCode !== null) { attempts.push(`worker exited during startup: ${child.exitCode ?? child.signalCode}`); break; }
@@ -189,8 +192,12 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     }
     // No retry while a failed candidate remains alive or owns an unverified lock.
     const candidate = replacement ? nextIdentity(storeDir) : identity(storeDir);
-    if (candidate && !workerDefinitelyDead(candidate) && !await ping(storeDir, candidate))
-      throw new Error(`worker startup failed, owner unverified; ${attempts.join('; ')}; see worker.log`);
+    if (candidate) {
+      const responsive = await ping(storeDir, candidate);
+      if (responsive && !replacement) checkStartupIdentity(candidate);
+      if (!responsive && !workerDefinitelyDead(candidate))
+        throw new Error(`worker startup failed, owner unverified; ${attempts.join('; ')}; see worker.log`);
+    }
     await delay(100);
   }
   throw new Error(`worker startup failed after ${retries + 1} attempts: ${attempts.join('; ')}; see ${join(storeDir, 'worker.log')}`);
