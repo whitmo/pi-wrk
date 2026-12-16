@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync, cpSync, symlinkSync, readlinkSync, appendFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync, cpSync, symlinkSync, readlinkSync, appendFileSync, readdirSync, lstatSync } from 'node:fs';
 import { admitJob, getJob, readJobOutput, requestCancel, touchOwner } from '../src/store.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1202,6 +1202,76 @@ async function fixtureIdentity(dir) {
   } finally { stop.abort(); await worker.catch(() => {}); }
 }
 
+const pendingProbe = `
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ensureWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+try {
+  await ensureWorker(process.argv[1], { spawnWorker: () => {
+    writeFileSync(join(process.argv[1], 'launched'), 'yes');
+    throw new Error('unsafe launch');
+  } });
+  console.log('ready');
+} catch (error) {
+  console.log('rejected: ' + error.message);
+}
+`;
+
+test('special pending FIFO refuses startup without blocking', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-special-pending-'));
+  const path = join(dir, 'worker.next.lock');
+  try {
+    const fifo = spawnSync('mkfifo', [path], { encoding: 'utf8' });
+    assert.equal(fifo.status, 0, fifo.stderr);
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', pendingProbe, dir], { timeout: 2000, encoding: 'utf8' });
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.signal, null);
+    assert.match(result.stdout, /rejected: pending.*(unknown|unreadable)/i);
+    assert.equal(existsSync(join(dir, 'launched')), false);
+    assert.equal(lstatSync(path).isFIFO(), true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('special pending FIFO leaves compatible incumbent usable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-special-serving-'));
+  const stop = new AbortController();
+  const worker = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
+  const path = join(dir, 'worker.next.lock');
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const lock = readFileSync(join(dir, 'worker.lock'), 'utf8');
+    const fifo = spawnSync('mkfifo', [path], { encoding: 'utf8' });
+    assert.equal(fifo.status, 0, fifo.stderr);
+    const probe = spawn(process.execPath, ['--input-type=module', '-e', pendingProbe, dir], {
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 2000, killSignal: 'SIGKILL',
+    });
+    let stdout = '', stderr = '';
+    probe.stdout.on('data', chunk => { stdout += chunk; });
+    probe.stderr.on('data', chunk => { stderr += chunk; });
+    const [code, signal] = await once(probe, 'close');
+    assert.equal(code, 0, stderr);
+    assert.equal(signal, null, 'incumbent probe timed out');
+    assert.match(stdout, /ready/);
+    assert.equal(existsSync(join(dir, 'launched')), false);
+    assert.equal(lstatSync(path).isFIFO(), true);
+    assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), lock);
+  } finally {
+    stop.abort(); await worker.catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('empty regular pending record refuses startup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-empty-pending-'));
+  const path = join(dir, 'worker.next.lock');
+  try {
+    writeFileSync(path, '');
+    await assert.rejects(ensureWorker(dir, { spawnWorker: () => assert.fail('unsafe launch') }), /pending.*unknown/i);
+    assert.equal(readFileSync(path, 'utf8'), '');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('unreadable pending lock refuses startup without incumbent or with dead incumbent', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-unreadable-pending-'));
   const path = join(dir, 'worker.next.lock');
@@ -1450,7 +1520,7 @@ test('responsive pending successor without incumbent reports unknown ownership, 
   }
 });
 
-async function delayedSuccessorFixture(protocolVersion) {
+async function delayedSuccessorFixture(protocolVersion, publishPending = true) {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-delayed-successor-'));
   let original;
   try { original = await fixtureIdentity(dir); }
@@ -1486,8 +1556,8 @@ async function delayedSuccessorFixture(protocolVersion) {
     oldServer.listen(oldSocket); await once(oldServer, 'listening');
     nextServer.listen(nextSocket); await once(nextServer, 'listening');
     writeFileSync(join(dir, 'worker.lock'), YAML.stringify(incumbent));
-    writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify(successor));
-    const locks = ['worker.lock', 'worker.next.lock'].map(name => readFileSync(join(dir, name), 'utf8'));
+    if (publishPending) writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify(successor));
+    const locks = publishPending ? ['worker.lock', 'worker.next.lock'].map(name => readFileSync(join(dir, name), 'utf8')) : null;
     return {
       dir, incumbent, successor, locks,
       get handoffs() { return handoffs; }, get pings() { return pings; },
@@ -1518,6 +1588,22 @@ test('delayed compatible pending successor receives handoff', async () => {
     assert.equal(YAML.parse(readFileSync(join(f.dir, 'worker.handoff'), 'utf8')).old, f.incumbent.token);
     assert.deepEqual(['worker.lock', 'worker.next.lock'].map(name => readFileSync(join(f.dir, name), 'utf8')), f.locks);
   } finally { await f.close(); }
+});
+
+test('incomplete regular pending record during replacement polling is retried', async () => {
+  const f = await delayedSuccessorFixture(3, false);
+  const path = join(f.dir, 'worker.next.lock');
+  let timer, launches = 0;
+  try {
+    await ensureWorker(f.dir, { timeoutMs: 1500, spawnWorker: () => {
+      launches++;
+      writeFileSync(path, 'pid: &owner 123\ncopy: *ow');
+      timer = setTimeout(() => writeFileSync(path, YAML.stringify(f.successor)), 120);
+      return { unref() {}, once() {}, exitCode: null, signalCode: null };
+    } });
+    assert.equal(launches, 1);
+    assert.equal(f.handoffs, 1);
+  } finally { clearTimeout(timer); await f.close(); }
 });
 
 test('newly launched responsive legacy successor reports protocol mismatch', async () => {
