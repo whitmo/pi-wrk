@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync, cpSync, symlinkSync, readlinkSync, appendFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync, cpSync, symlinkSync, readlinkSync, appendFileSync, readdirSync, lstatSync } from 'node:fs';
 import { admitJob, getJob, readJobOutput, requestCancel, touchOwner } from '../src/store.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1201,6 +1201,82 @@ async function fixtureIdentity(dir) {
     return YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
   } finally { stop.abort(); await worker.catch(() => {}); }
 }
+
+const pendingProbe = `
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ensureWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+try {
+  await ensureWorker(process.argv[1], { spawnWorker: () => {
+    writeFileSync(join(process.argv[1], 'launched'), 'yes');
+    throw new Error('unsafe launch');
+  } });
+  console.log('ready');
+} catch (error) {
+  console.log('rejected: ' + error.message);
+}
+`;
+
+test('special pending FIFO refuses startup without blocking', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-special-pending-'));
+  const path = join(dir, 'worker.next.lock');
+  try {
+    const fifo = spawnSync('mkfifo', [path], { encoding: 'utf8' });
+    assert.equal(fifo.status, 0, fifo.stderr);
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', pendingProbe, dir], { timeout: 2000, encoding: 'utf8' });
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.signal, null);
+    assert.match(result.stdout, /rejected: pending.*(unknown|unreadable)/i);
+    assert.equal(existsSync(join(dir, 'launched')), false);
+    assert.equal(lstatSync(path).isFIFO(), true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('special pending FIFO leaves compatible incumbent usable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-special-serving-'));
+  const stop = new AbortController();
+  const worker = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
+  const path = join(dir, 'worker.next.lock');
+  let probe;
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const lock = readFileSync(join(dir, 'worker.lock'), 'utf8');
+    const fifo = spawnSync('mkfifo', [path], { encoding: 'utf8' });
+    assert.equal(fifo.status, 0, fifo.stderr);
+    probe = spawn(process.execPath, ['--input-type=module', '-e', pendingProbe, dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    probe.stdout.on('data', chunk => { stdout += chunk; });
+    probe.stderr.on('data', chunk => { stderr += chunk; });
+    const timed = await Promise.race([
+      once(probe, 'close').then(([code, signal]) => ({ code, signal })),
+      new Promise(resolve => { const timer = setTimeout(() => { probe.kill('SIGKILL'); resolve({ timedOut: true }); }, 2000); probe.once('close', () => clearTimeout(timer)); }),
+    ]);
+    assert.equal(timed.timedOut, undefined, 'incumbent probe timed out');
+    assert.equal(timed.code, 0, stderr);
+    assert.equal(timed.signal, null);
+    assert.match(stdout, /ready/);
+    assert.equal(existsSync(join(dir, 'launched')), false);
+    assert.equal(lstatSync(path).isFIFO(), true);
+    assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), lock);
+  } finally {
+    if (probe && probe.exitCode === null && probe.signalCode === null) {
+      probe.kill('SIGKILL'); await once(probe, 'close');
+    }
+    stop.abort(); await worker.catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('empty regular pending record refuses startup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-empty-pending-'));
+  const path = join(dir, 'worker.next.lock');
+  try {
+    writeFileSync(path, '');
+    await assert.rejects(ensureWorker(dir, { spawnWorker: () => assert.fail('unsafe launch') }), /pending.*unknown/i);
+    assert.equal(readFileSync(path, 'utf8'), '');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('unreadable pending lock refuses startup without incumbent or with dead incumbent', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-unreadable-pending-'));

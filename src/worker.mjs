@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { openSync, closeSync, readFileSync, writeFileSync, unlinkSync, statSync, mkdirSync, lstatSync, chmodSync, linkSync, readdirSync } from 'node:fs';
+import { openSync, closeSync, readFileSync, writeFileSync, unlinkSync, statSync, mkdirSync, lstatSync, fstatSync, chmodSync, linkSync, readdirSync, constants } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,16 +78,28 @@ const ping = async (storeDir, owner, timeoutMs) => {
 const nextIdentity = storeDir => {
   try { return YAML.parse(readFileSync(join(storeDir, 'worker.next.lock'), 'utf8')); } catch { return null; }
 };
-const checkedPendingIdentity = storeDir => {
-  const pending = nextIdentity(storeDir);
-  if (pending) return pending;
-  try { lstatSync(join(storeDir, 'worker.next.lock')); }
-  catch (error) {
+function pendingIdentity(storeDir, strict = false) {
+  const path = join(storeDir, 'worker.next.lock');
+  try {
+    if (!lstatSync(path).isFile()) throw new Error('pending worker owner unknown; non-regular lock');
+  } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw new Error('pending worker owner unknown; cannot inspect lock', { cause: error });
   }
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    if (!fstatSync(fd).isFile()) throw new Error('non-regular lock');
+    const pending = YAML.parse(readFileSync(fd, 'utf8'));
+    if (pending || !strict) return pending;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    if (!strict && error.name === 'YAMLParseError') return null;
+    throw new Error('pending worker owner unknown; cannot read lock', { cause: error });
+  } finally { if (fd !== undefined) closeSync(fd); }
   throw new Error('pending worker owner unknown; cannot read lock');
-};
+}
+const checkedPendingIdentity = storeDir => pendingIdentity(storeDir, true);
 
 // Lock values are untrusted: only fixed-format identities may appear in errors.
 const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
@@ -137,7 +149,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     }
     if (old && !incumbentCompatible && await ping(storeDir, old)) {
       if (old.protocolVersion !== protocolVersion) throw incompatibleWorker();
-      const next = nextIdentity(storeDir);
+      const next = pendingIdentity(storeDir);
       if (next && await ping(storeDir, next)) {
         if (next.protocolVersion !== protocolVersion || next.replaces !== old.token) throw replacementIdentityError(old, next);
         if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
@@ -174,7 +186,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     const until = Date.now() + timeoutMs;
     while (Date.now() < until) {
       if (spawnError) { attempts.push(`spawn failed: ${spawnError.message}`); break; }
-      const current = replacement ? nextIdentity(storeDir) : identity(storeDir);
+      const current = replacement ? pendingIdentity(storeDir) : identity(storeDir);
       if (current && await ping(storeDir, current, 100)) {
         if (replacement) {
           if (current.protocolVersion !== protocolVersion || current.replaces !== replacement || current.buildId !== buildId)
@@ -191,7 +203,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       throw new Error(`worker startup timed out; owner may still be alive; see ${join(storeDir, 'worker.log')}`);
     }
     // No retry while a failed candidate remains alive or owns an unverified lock.
-    const candidate = replacement ? nextIdentity(storeDir) : identity(storeDir);
+    const candidate = replacement ? pendingIdentity(storeDir) : identity(storeDir);
     if (candidate) {
       const responsive = await ping(storeDir, candidate);
       if (responsive && !replacement) checkStartupIdentity(candidate);
