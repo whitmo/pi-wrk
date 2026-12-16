@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 import { admitJob, getJob } from '../src/store.mjs';
 import { ensureWorker, runWorker } from '../src/worker.mjs';
@@ -54,9 +54,14 @@ test('a promoted replacement can hand off to a second replacement', async t => {
   const handoff = () => YAML.parse(readFileSync(marker, 'utf8'));
   const olderBuild = label => writeFileSync(lock, readFileSync(lock, 'utf8').replace(/buildId: .*/, `buildId: ${label}`));
   const gate = label => join(root, `${label}.release`);
-  const job = (label, held = false) => admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
-    request: { runner: 'shell', prompt: '', lifetime: 'independent',
-      options: { command: `printf '%s %s %s\\n' ${label} "$PPID" "$$" >> '${starts}'; ${held ? `while [ ! -f '${gate(label)}' ]; do sleep 0.05; done` : ':'}` } } });
+  const jobs = [];
+  const job = (label, held = false) => {
+    const admitted = admitJob(dir, { ownerId: 'owner', projectRoot: root, cwd: root,
+      request: { runner: 'shell', prompt: '', lifetime: 'independent',
+        options: { command: `printf '%s %s %s\\n' ${label} "$PPID" "$$" >> '${starts}'; ${held ? `while [ ! -f '${gate(label)}' ]; do sleep 0.05; done` : ':'}` } } });
+    jobs.push(admitted);
+    return admitted;
+  };
   const started = label => entries().some(([name]) => name === label);
   const stop = new AbortController();
   const a = job('A', true);
@@ -110,9 +115,23 @@ test('a promoted replacement can hand off to a second replacement', async t => {
   } finally {
     writeFileSync(gate('A'), 'release');
     writeFileSync(gate('B'), 'release');
-    // Shell jobs run in their own process groups; only terminate groups started by this fixture.
-    for (const [, , pid] of entries()) {
-      try { process.kill(-Number(pid), 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    // Let every admitted fixture job settle before stopping its worker. A shell
+    // claimed but not yet logged still has time to start and exit via its gate.
+    let settled = false;
+    try {
+      await until(() => jobs.every(current => ['succeeded', 'failed', 'cancelled', 'interrupted', 'skipped'].includes(getJob(dir, current.id).status)), 5000);
+      settled = true;
+    } catch { /* Collect and stop fixture process groups below. */ }
+    // A group can exist before the shell writes its start log. Discover direct
+    // children of fixture workers before stopping those workers (which reparent shells).
+    const owners = new Set([process.pid, ...children.map(child => child.pid)]);
+    const groups = new Set(entries().map(([, , pid]) => Number(pid)));
+    if (!settled) {
+      const processes = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid='], { encoding: 'utf8' });
+      for (const line of processes.split('\n')) {
+        const [pid, parent, group] = line.trim().split(/\s+/).map(Number);
+        if (owners.has(parent) && pid === group && pid !== process.pid) groups.add(group);
+      }
     }
     stop.abort();
     await initial.catch(() => {});
@@ -121,6 +140,18 @@ test('a promoted replacement can hand off to a second replacement', async t => {
       const closed = once(child, 'close');
       child.kill('SIGTERM');
       await closed;
+    }
+    // The shell runner uses detached groups. Wait for them, then force-stop
+    // only fixture groups if a failed assertion left a command alive.
+    const alive = pid => { try { process.kill(-pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; } };
+    for (const pid of groups) {
+      if (!alive(pid)) continue;
+      process.kill(-pid, 'SIGTERM');
+      try { await until(() => !alive(pid), 1000); }
+      catch {
+        if (alive(pid)) process.kill(-pid, 'SIGKILL');
+        await until(() => !alive(pid), 1000);
+      }
     }
     rmSync(root, { recursive: true, force: true });
   }
