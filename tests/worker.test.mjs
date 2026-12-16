@@ -47,6 +47,42 @@ async function running(f, runners, options = {}) {
   return { stop: async () => { stop.abort(); await work; } };
 }
 
+function specialLock(dir, name) {
+  const path = join(dir, name);
+  assert.equal(spawnSync('mkfifo', [path]).status, 0);
+  return path;
+}
+
+function boundedWorker(script, dir) {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, dir], { encoding: 'utf8', timeout: 2000 });
+  assert.equal(result.error?.code, undefined, `child blocked: ${result.error}`);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /worker owner unknown/i);
+}
+
+test('special incumbent FIFO rejects ensureWorker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-incumbent-fifo-'));
+  try {
+    const path = specialLock(dir, 'worker.lock');
+    boundedWorker(`import { ensureWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+      import { writeFileSync } from 'node:fs';
+      try { await ensureWorker(process.argv[1], { spawnWorker: () => { writeFileSync(process.argv[1] + '/launched', 'yes'); throw Error('unsafe launch'); } }); }
+      catch (error) { console.log(error.message); }`, dir);
+    assert.equal(lstatSync(path).isFIFO(), true);
+    assert.equal(existsSync(join(dir, 'launched')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('special incumbent FIFO rejects runWorker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-incumbent-fifo-'));
+  try {
+    const path = specialLock(dir, 'worker.lock');
+    boundedWorker(`import { runWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+      try { await runWorker({ storeDir: process.argv[1] }); } catch (error) { console.log(error.message); }`, dir);
+    assert.equal(lstatSync(path).isFIFO(), true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 async function until(predicate, timeoutMs = 500) {
   for (let n = 0; n < timeoutMs / 5; n++) {
     if (predicate()) return;

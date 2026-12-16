@@ -37,10 +37,27 @@ function socketPath(storeDir, token) {
 }
 const errorText = error => error instanceof Error ? error.message : String(error);
 
-function identity(storeDir) {
-  try { return YAML.parse(readFileSync(join(storeDir, lockName), 'utf8')); }
-  catch { return null; }
+function lifecycleIdentity(storeDir, name, label) {
+  const path = join(storeDir, name);
+  let entry;
+  try { entry = lstatSync(path); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error(`${label} owner unknown; cannot inspect lock`, { cause: error });
+  }
+  if (!entry.isFile()) throw new Error(`${label} owner unknown; cannot inspect lock (non-regular entry)`);
+  let fd, contents;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    if (!fstatSync(fd).isFile()) throw new Error('non-regular descriptor');
+    contents = readFileSync(fd, 'utf8');
+  } catch (error) {
+    throw new Error(`${label} owner unknown; cannot inspect lock`, { cause: error });
+  } finally { if (fd !== undefined) closeSync(fd); }
+  try { return YAML.parse(contents); } catch { return null; }
 }
+
+const identity = storeDir => lifecycleIdentity(storeDir, lockName, 'worker');
 
 function workerDefinitelyDead(owner) {
   if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0) return false;
