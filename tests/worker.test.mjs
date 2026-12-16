@@ -1114,18 +1114,23 @@ test('responsive successors with wrong ownership, protocol, or unsafe fields are
   }
 });
 
+async function fixtureIdentity(dir) {
+  const stop = new AbortController();
+  const worker = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    return YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
+  } finally { stop.abort(); await worker.catch(() => {}); }
+}
+
 test('malformed incumbent tokens cannot prove ownership', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-malformed-owner-'));
-  const stop = new AbortController();
-  const fixtureWorker = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
-  await until(() => existsSync(join(dir, 'worker.lock')));
-  const original = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
-  stop.abort(); await fixtureWorker;
   const socketDir = join('/tmp', `pi-wrk-${process.getuid()}`);
   const socket = join(socketDir, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-harmless.sock`);
   let connections = 0, launches = 0;
   const server = createServer(connection => { connections++; connection.end('harmless\n'); });
   try {
+    const original = await fixtureIdentity(dir);
     server.listen(socket); await once(server, 'listening');
     for (const token of [null, undefined, '', 42, '../unsafe', 'harmless']) {
       const lock = YAML.stringify({ ...original, token });
@@ -1138,7 +1143,7 @@ test('malformed incumbent tokens cannot prove ownership', async () => {
     }
     assert.equal(connections, 0);
   } finally {
-    await new Promise(resolveClosed => server.close(resolveClosed));
+    if (server.listening) await new Promise(resolveClosed => server.close(resolveClosed));
     rmSync(socket, { force: true });
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1146,12 +1151,8 @@ test('malformed incumbent tokens cannot prove ownership', async () => {
 
 test('malformed pending token cannot stand in for a live successor', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-malformed-pending-'));
-  const stop = new AbortController();
-  const fixtureWorker = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
   try {
-    await until(() => existsSync(join(dir, 'worker.lock')));
-    const original = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
-    stop.abort(); await fixtureWorker;
+    const original = await fixtureIdentity(dir);
     for (const protocolVersion of [3, 2]) {
       const lock = YAML.stringify({ ...original, token: null, protocolVersion });
       writeFileSync(join(dir, 'worker.next.lock'), lock);
@@ -1164,7 +1165,7 @@ test('malformed pending token cannot stand in for a live successor', async () =>
     rmSync(join(dir, 'worker.next.lock'));
     await assert.rejects(ensureWorker(dir, { spawnWorker: () => assert.fail('third scheduler') }), /cannot prove owner dead/);
     assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), legacy);
-  } finally { stop.abort(); await fixtureWorker.catch(() => {}); rmSync(dir, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('present incumbent with null token refuses unverified ownership', async () => {
@@ -1222,11 +1223,9 @@ test('responsive pending successor without incumbent reports unknown ownership, 
 
 async function delayedSuccessorFixture(protocolVersion) {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-delayed-successor-'));
-  const stop = new AbortController();
-  const worker = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
-  await until(() => existsSync(join(dir, 'worker.lock')));
-  const original = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
-  stop.abort(); await worker;
+  let original;
+  try { original = await fixtureIdentity(dir); }
+  catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
   const incumbent = { ...original, buildId: 'a'.repeat(64) };
   const successor = { ...original, token: protocolVersion === 3 ? randomUUID() : 'legacy-token', replaces: incumbent.token, protocolVersion };
   const base = join('/tmp', `pi-wrk-${process.getuid()}`, createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32));
@@ -1247,6 +1246,13 @@ async function delayedSuccessorFixture(protocolVersion) {
     const wait = ++pings === 1 ? 500 : 10;
     setTimeout(() => { if (!connection.destroyed) connection.end(`${successor.token}\n`); }, wait).unref();
   });
+  const close = async () => {
+    for (const server of [oldServer, nextServer]) {
+      if (server.listening) await new Promise(resolveClosed => server.close(resolveClosed));
+    }
+    rmSync(oldSocket, { force: true }); rmSync(nextSocket, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  };
   try {
     oldServer.listen(oldSocket); await once(oldServer, 'listening');
     nextServer.listen(nextSocket); await once(nextServer, 'listening');
@@ -1256,18 +1262,9 @@ async function delayedSuccessorFixture(protocolVersion) {
     return {
       dir, incumbent, successor, locks,
       get handoffs() { return handoffs; }, get pings() { return pings; },
-      close: async () => {
-        await Promise.all([oldServer, nextServer].map(server => new Promise(resolveClosed => server.close(resolveClosed))));
-        rmSync(oldSocket, { force: true }); rmSync(nextSocket, { force: true });
-        rmSync(dir, { recursive: true, force: true });
-      },
+      close,
     };
-  } catch (error) {
-    for (const server of [oldServer, nextServer]) if (server.listening) await new Promise(resolveClosed => server.close(resolveClosed));
-    rmSync(oldSocket, { force: true }); rmSync(nextSocket, { force: true });
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
+  } catch (error) { await close(); throw error; }
 }
 
 test('delayed incompatible pending successor cannot receive handoff', async () => {
