@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { selectCheckout } from '../src/checkout-selection.mjs';
 
 const git = (cwd, ...args) => {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
   if (result.status) throw new Error(result.stderr);
   return result.stdout.trim();
 };

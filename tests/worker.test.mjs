@@ -878,13 +878,13 @@ test('detached worker gives each routed child a different name and carries it in
 test('worker removes owned clean source worktree on success and retains result branch', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wrk-owned-worker-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  const git = (...args) => { const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
   writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
   const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
   const f = fixture([{ id: 'owned', workspace: space, projectRoot: space.projectRoot, cwd: space.cwd }]);
   const worker = await running(f, { agent: async () => {
-    const result = spawnSync('git', ['-C', space.projectRoot, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'result']);
+    const result = spawnSync('git', ['-c', 'commit.gpgsign=false', '-C', space.projectRoot, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'result']);
     assert.equal(result.status, 0);
     return { summary: 'done' };
   } });
@@ -898,7 +898,7 @@ test('worker removes owned clean source worktree on success and retains result b
 test('worker retains and reports a dirty source worktree instead of deleting it', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wrk-owned-dirty-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  const git = (...args) => { const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
   writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
   const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
@@ -915,7 +915,7 @@ test('worker retains and reports a dirty source worktree instead of deleting it'
 test('queued cancellation cleans a source worktree without launching the runner', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wrk-owned-cancel-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  const git = (...args) => { const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
   writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
   const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
@@ -931,7 +931,7 @@ test('queued cancellation cleans a source worktree without launching the runner'
 test('skipped conditional job cleans its owned source worktree', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wrk-owned-skipped-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  const git = (...args) => { const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
   writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
   const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
@@ -947,7 +947,7 @@ test('skipped conditional job cleans its owned source worktree', async t => {
 test('worker restart reconciles terminal owned worktree left before cleanup', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wrk-owned-restart-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) => { const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
+  const git = (...args) => { const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); };
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
   writeFileSync(join(root, 'README'), 'base'); git('add', 'README'); git('commit', '-qm', 'base');
   const space = createJobWorkspace(root, git('rev-parse', 'HEAD'));
