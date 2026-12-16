@@ -364,6 +364,14 @@ async function ownWorker(storeDir, replaces) {
         writeFileSync(fd, YAML.stringify({ pid: process.pid, token, protocolVersion, buildId, replaces, startedAt: Date.now() }));
       } finally { closeSync(fd); }
     }
+    if (published) {
+      let target;
+      try { target = lstatSync(join(storeDir, lockName)); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (!target) published = false;
+      else if (target.dev !== stagedFile.dev || target.ino !== stagedFile.ino)
+        throw unknownOwner('pending worker owner unknown; published lock changed');
+    }
     if (!published) {
       const source = lstatSync(staging);
       if (!source.isFile() || source.dev !== stagedFile.dev || source.ino !== stagedFile.ino)
@@ -514,7 +522,7 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       let incumbent, incumbentUnknown = false;
       try { incumbent = ownership ? identity(storeDir) : null; }
       catch { incumbentUnknown = true; }
-      if (ownership && !incumbentUnknown && !ownership.draining && (!replaces || incumbent?.token === ownership.token)) {
+      if (ownership && !incumbentUnknown && !ownership.draining && (!replaces || ownership.promoted && incumbent?.token === ownership.token)) {
         fileIn ??= createPipeBroker(storeDir);
         try { fileIn.poll(); } catch (error) { console.error(`file-in poll failed: ${error}`); }
       } else if (fileIn) { fileIn.close(); fileIn = undefined; }
@@ -538,7 +546,7 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
         try { pending = nextIdentity(storeDir); }
         catch { admissionUnknown = true; }
         if (pending?.token !== ownership.token) admissionUnknown = true;
-        if (!admissionUnknown && !incumbent) {
+        if (!admissionUnknown && (!incumbent || incumbent.token === ownership.token)) {
           try { ownership.promote(); incumbent = identity(storeDir); }
           catch (error) {
             if (error.code !== 'WORKER_OWNER_UNKNOWN') throw error;
@@ -550,6 +558,11 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       if (replaces && !admissionUnknown && incumbent?.token === replaces && !await ping(storeDir, incumbent, 100)) {
         if (workerDefinitelyDead(incumbent)) throw new Error('old worker lost during drain; replacement must stop before scheduling further work');
         admissionUnknown = true;
+      }
+      // The ping yielded to other processes. Recheck before any job claim.
+      if (replaces && !ownership.promoted) {
+        try { if (nextIdentity(storeDir)?.token !== ownership.token) admissionUnknown = true; }
+        catch { admissionUnknown = true; }
       }
       const jobs = store.listWorkerJobs(storeDir);
       for (const job of jobs) {

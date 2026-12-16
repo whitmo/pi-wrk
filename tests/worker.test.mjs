@@ -137,10 +137,10 @@ test('lifecycle malformed regular pending refuses replacement without special-fi
 
 test('lifecycle shutdown FIFO releases independently', async () => {
   if (!process.env.WORKER_FIFO_CHILD) {
-    const result = spawnSync(process.execPath, ['--test', '--test-name-pattern=^lifecycle shutdown FIFO releases independently$', fileURLToPath(import.meta.url)],
+    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^lifecycle shutdown FIFO releases independently$', fileURLToPath(import.meta.url)],
       { timeout: 2500, encoding: 'utf8', env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT')), WORKER_FIFO_CHILD: '1' } });
     assert.equal(result.status, 0, result.stderr || result.stdout || result.error?.message);
-    assert.match(result.stdout, /✔ lifecycle shutdown FIFO releases independently/);
+    assert.match(result.stdout, /^ok 1 - lifecycle shutdown FIFO releases independently/m);
     return;
   }
   const dir = mkdtempSync(join(tmpdir(), 'wrk-shutdown-fifo-'));
@@ -160,10 +160,10 @@ test('lifecycle shutdown FIFO releases independently', async () => {
 
 test('lifecycle drain FIFO preserves active runner', async () => {
   if (!process.env.WORKER_FIFO_CHILD) {
-    const result = spawnSync(process.execPath, ['--test', '--test-name-pattern=^lifecycle drain FIFO preserves active runner$', fileURLToPath(import.meta.url)],
+    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^lifecycle drain FIFO preserves active runner$', fileURLToPath(import.meta.url)],
       { timeout: 2500, encoding: 'utf8', env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT')), WORKER_FIFO_CHILD: '1' } });
     assert.equal(result.status, 0, result.stderr || result.stdout || result.error?.message);
-    assert.match(result.stdout, /✔ lifecycle drain FIFO preserves active runner/);
+    assert.match(result.stdout, /^ok 1 - lifecycle drain FIFO preserves active runner/m);
     return;
   }
   const dir = mkdtempSync(join(tmpdir(), 'wrk-drain-fifo-'));
@@ -205,7 +205,7 @@ test('lifecycle drain FIFO preserves active runner', async () => {
   }
 });
 
-async function promotionFixture(unsafe, occupiedStage = false) {
+async function promotionFixture(unsafe, occupiedStage = false, pingRace = false) {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-promote-fifo-'));
   const identity = await fixtureIdentity(dir);
   const old = { ...identity, buildId: 'a'.repeat(64) };
@@ -213,9 +213,10 @@ async function promotionFixture(unsafe, occupiedStage = false) {
   const pending = join(dir, 'worker.next.lock');
   writeFileSync(lock, YAML.stringify(old));
   const socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${old.token}.sock`);
-  let handoffs = 0, child, server, successor;
+  let handoffs = 0, child, server, successor, completed = false, swapOnPing, delayedJob;
   try {
     server = createServer(connection => {
+      if (swapOnPing && handoffs) { const swap = swapOnPing; swapOnPing = null; swap(); }
       connection.on('data', data => {
         if (JSON.parse(data.toString()).action === 'handoff') {
           handoffs++;
@@ -223,7 +224,7 @@ async function promotionFixture(unsafe, occupiedStage = false) {
           connection.end('handoff-ok\n');
         }
       });
-      setTimeout(() => { if (!connection.destroyed) connection.end(`${old.token}\n`); }, 10).unref();
+      setTimeout(() => { if (!connection.destroyed) connection.end(`${old.token}\n`); }, pingRace ? 40 : 10).unref();
     });
     server.listen(socket); await once(server, 'listening');
     const script = `import { runWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
@@ -239,10 +240,24 @@ async function promotionFixture(unsafe, occupiedStage = false) {
     await until(() => existsSync(join(dir, 'worker.handoff')));
     assert.equal(handoffs, 1);
     const stage = join(dir, `worker.${successor.token}.stage`);
+    if (pingRace) {
+      swapOnPing = () => {
+        rmSync(pending); specialLock(dir, 'worker.next.lock');
+        delayedJob = admitJob(dir, { ownerId: 'owner', projectRoot: dir, cwd: dir,
+          request: { runner: 'shell', prompt: '', lifetime: 'independent', options: { command: 'printf resumed' } } });
+      };
+      await until(() => delayedJob, 1500);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(getJob(dir, delayedJob.id).status, 'queued');
+      rmSync(pending);
+      writeFileSync(pending, YAML.stringify(successor));
+      await until(() => getJob(dir, delayedJob.id).status === 'succeeded', 1500);
+    }
     if (occupiedStage) writeFileSync(stage, 'fixture-owned');
     if (unsafe) { rmSync(pending); specialLock(dir, 'worker.next.lock'); }
-    rmSync(lock); // Only the fixture-owned incumbent lock is released.
-    if (occupiedStage) {
+    if (!pingRace) rmSync(lock); // Only the fixture-owned incumbent lock is released.
+    if (pingRace) { /* pre-promotion admission has been checked above */ }
+    else if (occupiedStage) {
       const closed = once(child, 'close');
       const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
       try { await closed; } finally { clearTimeout(timer); }
@@ -270,27 +285,32 @@ async function promotionFixture(unsafe, occupiedStage = false) {
       await until(() => getJob(dir, job.id).status === 'succeeded', 1500);
       assert.equal(lstatSync(fifo).isFIFO(), true);
     }
+    completed = true;
   } finally {
-    if (child && child.exitCode === null && child.signalCode === null) {
-      const closed = once(child, 'close'); child.kill('SIGTERM');
-      let forced = false;
-      const timer = setTimeout(() => { forced = true; child.kill('SIGKILL'); }, 2000);
-      try { await closed; } finally { clearTimeout(timer); }
+    let forced = false, releaseVerified = false;
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        const closed = once(child, 'close'); child.kill('SIGTERM');
+        const timer = setTimeout(() => { forced = true; child.kill('SIGKILL'); }, 2000);
+        try { await closed; } finally { clearTimeout(timer); }
+      }
+      if (completed && successor && !unsafe && !occupiedStage && !pingRace)
+        releaseVerified = !existsSync(lock) && !existsSync(join(dir, `worker.${successor.token}.stage`)) && lstatSync(pending).isFIFO();
+    } finally {
+      if (server?.listening) await new Promise(resolve => server.close(resolve));
+      rmSync(socket, { force: true }); rmSync(dir, { recursive: true, force: true });
+    }
+    if (completed) {
       assert.equal(forced, false, 'successor did not stop promptly');
+      if (!unsafe && !occupiedStage && !pingRace) assert.equal(releaseVerified, true, 'promoted lock/stage must be released; FIFO preserved');
     }
-    if (successor && !unsafe && !occupiedStage) {
-      assert.equal(existsSync(lock), false, 'promoted lock must be released');
-      assert.equal(existsSync(join(dir, `worker.${successor.token}.stage`)), false);
-      assert.equal(lstatSync(pending).isFIFO(), true, 'foreign pending entry must survive');
-    }
-    if (server?.listening) await new Promise(resolve => server.close(resolve));
-    rmSync(socket, { force: true }); rmSync(dir, { recursive: true, force: true });
   }
 }
 
 test('lifecycle promotion regular control succeeds', () => promotionFixture(false));
 test('lifecycle promotion FIFO refuses untrusted source', () => promotionFixture(true));
 test('lifecycle promotion preserves foreign staging entry', () => promotionFixture(false, true));
+test('lifecycle successor rechecks pending after incumbent ping', () => promotionFixture(false, false, true));
 
 async function until(predicate, timeoutMs = 500) {
   for (let n = 0; n < timeoutMs / 5; n++) {
