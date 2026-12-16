@@ -48,10 +48,12 @@ function workerDefinitelyDead(owner) {
   catch (error) { return error.code === 'ESRCH'; }
 }
 
+const uuidToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function usableToken(owner) {
   if (typeof owner?.token !== 'string') return false;
   return (owner.protocolVersion === protocolVersion
-    ? /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    ? uuidToken
     : /^[a-zA-Z0-9_-]{1,128}$/).test(owner.token);
 }
 
@@ -70,7 +72,6 @@ function ask(storeDir, owner, action = 'ping', timeoutMs = 400) {
   });
 }
 const ping = async (storeDir, owner, timeoutMs) => {
-  if (!usableToken(owner)) return false;
   const response = await ask(storeDir, owner, 'ping', timeoutMs);
   return response !== null && response === owner.token;
 };
@@ -82,7 +83,7 @@ const nextIdentity = storeDir => {
 function replacementIdentityError(incumbent, successor) {
   const incumbentToken = incumbent?.token;
   const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
-  const token = value => display(value, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  const token = value => display(value, uuidToken);
   const build = value => display(value, /^[0-9a-f]{64}$/i);
   const protocol = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'unknown';
   const differences = [
