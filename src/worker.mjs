@@ -86,17 +86,22 @@ function pendingIdentity(storeDir, strict = false) {
     if (error.code === 'ENOENT') return null;
     throw new Error('pending worker owner unknown; cannot inspect lock', { cause: error });
   }
-  let fd;
+  let fd, contents;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     if (!fstatSync(fd).isFile()) throw new Error('non-regular lock');
-    const pending = YAML.parse(readFileSync(fd, 'utf8'));
-    if (pending || !strict) return pending;
+    contents = readFileSync(fd, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') return null;
-    if (!strict && error.name === 'YAMLParseError') return null;
     throw new Error('pending worker owner unknown; cannot read lock', { cause: error });
   } finally { if (fd !== undefined) closeSync(fd); }
+  try {
+    const pending = YAML.parse(contents);
+    if (pending || !strict) return pending;
+  } catch (error) {
+    if (!strict) return null;
+    throw new Error('pending worker owner unknown; cannot read lock', { cause: error });
+  }
   throw new Error('pending worker owner unknown; cannot read lock');
 }
 const checkedPendingIdentity = storeDir => pendingIdentity(storeDir, true);

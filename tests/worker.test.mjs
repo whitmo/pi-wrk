@@ -1238,31 +1238,25 @@ test('special pending FIFO leaves compatible incumbent usable', async () => {
   const stop = new AbortController();
   const worker = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
   const path = join(dir, 'worker.next.lock');
-  let probe;
   try {
     await until(() => existsSync(join(dir, 'worker.lock')));
     const lock = readFileSync(join(dir, 'worker.lock'), 'utf8');
     const fifo = spawnSync('mkfifo', [path], { encoding: 'utf8' });
     assert.equal(fifo.status, 0, fifo.stderr);
-    probe = spawn(process.execPath, ['--input-type=module', '-e', pendingProbe, dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const probe = spawn(process.execPath, ['--input-type=module', '-e', pendingProbe, dir], {
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 2000, killSignal: 'SIGKILL',
+    });
     let stdout = '', stderr = '';
     probe.stdout.on('data', chunk => { stdout += chunk; });
     probe.stderr.on('data', chunk => { stderr += chunk; });
-    const timed = await Promise.race([
-      once(probe, 'close').then(([code, signal]) => ({ code, signal })),
-      new Promise(resolve => { const timer = setTimeout(() => { probe.kill('SIGKILL'); resolve({ timedOut: true }); }, 2000); probe.once('close', () => clearTimeout(timer)); }),
-    ]);
-    assert.equal(timed.timedOut, undefined, 'incumbent probe timed out');
-    assert.equal(timed.code, 0, stderr);
-    assert.equal(timed.signal, null);
+    const [code, signal] = await once(probe, 'close');
+    assert.equal(code, 0, stderr);
+    assert.equal(signal, null, 'incumbent probe timed out');
     assert.match(stdout, /ready/);
     assert.equal(existsSync(join(dir, 'launched')), false);
     assert.equal(lstatSync(path).isFIFO(), true);
     assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), lock);
   } finally {
-    if (probe && probe.exitCode === null && probe.signalCode === null) {
-      probe.kill('SIGKILL'); await once(probe, 'close');
-    }
     stop.abort(); await worker.catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1594,6 +1588,37 @@ test('delayed compatible pending successor receives handoff', async () => {
     assert.equal(YAML.parse(readFileSync(join(f.dir, 'worker.handoff'), 'utf8')).old, f.incumbent.token);
     assert.deepEqual(['worker.lock', 'worker.next.lock'].map(name => readFileSync(join(f.dir, name), 'utf8')), f.locks);
   } finally { await f.close(); }
+});
+
+test('incomplete regular pending record during replacement polling is retried', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-pending-partial-poll-'));
+  const incumbent = await fixtureIdentity(dir);
+  const old = { ...incumbent, buildId: 'a'.repeat(64) };
+  const token = randomUUID();
+  const base = join('/tmp', `pi-wrk-${process.getuid()}`, createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32));
+  const oldSocket = `${base}-${old.token}.sock`, nextSocket = `${base}-${token}.sock`;
+  const oldServer = createServer(connection => {
+    connection.on('data', () => connection.end('handoff-ok\n'));
+    setTimeout(() => { if (!connection.destroyed) connection.end(`${old.token}\n`); }, 10).unref();
+  });
+  const nextServer = createServer(connection => connection.end(`${token}\n`));
+  let timer, launches = 0;
+  try {
+    writeFileSync(join(dir, 'worker.lock'), YAML.stringify(old));
+    oldServer.listen(oldSocket); await once(oldServer, 'listening');
+    nextServer.listen(nextSocket); await once(nextServer, 'listening');
+    await ensureWorker(dir, { timeoutMs: 1000, spawnWorker: () => {
+      launches++;
+      writeFileSync(join(dir, 'worker.next.lock'), 'pid: &owner 123\ncopy: *ow');
+      timer = setTimeout(() => writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify({ pid: process.pid, token, replaces: old.token, protocolVersion: 3, buildId: incumbent.buildId })), 120);
+      return { unref() {}, once() {}, exitCode: null, signalCode: null };
+    } });
+    assert.equal(launches, 1);
+  } finally {
+    clearTimeout(timer);
+    for (const server of [oldServer, nextServer]) if (server.listening) await new Promise(resolveClosed => server.close(resolveClosed));
+    rmSync(oldSocket, { force: true }); rmSync(nextSocket, { force: true }); rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('newly launched responsive legacy successor reports protocol mismatch', async () => {
