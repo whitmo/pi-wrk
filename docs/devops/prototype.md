@@ -32,17 +32,17 @@ successor, ownership and protocol are checked before handoff; its build
 is compared with the caller afterward. A successor that responds only
 after a delayed ping must match ownership, protocol, and caller build
 before handoff. A replacement identity refusal lists the caller's
-expected build and the successor lock's observed build separately. If the incumbent
-token matches the successor's `replaces` token and only `build` differs,
+expected build and the successor lock's observed build separately. If the
+incumbent token matches the successor's `replaces` token and only `build` differs,
 refresh the Pi caller before retrying; this does not mean the two workers
 disagree. A pending successor may receive handoff before the stale caller
 refuses. An ownership or protocol mismatch, or an unresponsive owner,
 still requires investigation. Missing, malformed, or unsafe lock tokens
 cannot establish a live owner; if the recorded PID cannot be proved dead,
 the caller refuses to launch or report readiness. Do not kill a live
-worker or remove its lock solely because of this error. A failed standby leaves the incumbent serving;
-a live standby may first promote and require another submission to start the
-current build. This behavior was verified with disposable workers only; no
+worker or remove its lock solely because of this error. A failed standby
+leaves the incumbent serving; a live standby may first promote and require
+another submission to start the current build. This behavior was verified with disposable workers only; no
 production worker was touched.
 
 ## Focus awareness
