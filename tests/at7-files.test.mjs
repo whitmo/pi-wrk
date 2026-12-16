@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const { collectFileMessages } = await createJiti(import.meta.url).import('../extensions/at7-files.ts');
-const git = (root, ...args) => execFileSync('git', ['-C', root, ...args]);
+const git = (root, ...args) => execFileSync('git', ['-c', 'commit.gpgsign=false', '-C', root, ...args]);
 
 test('tracked symlink pointing outside the worktree is never read as a work file', async t => {
   const root = mkdtempSync(join(tmpdir(), 'at7-symlink-'));

@@ -172,7 +172,7 @@ test('Pi reload uses current fixture worker build and preserves each admission',
 test('fresh extension workspace API creates and cleans a job worktree', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wrk-workspace-api-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }).trim();
   git('init', '-q');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'base');
 
