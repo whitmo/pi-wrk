@@ -1196,6 +1196,36 @@ test('unreadable pending arriving on final prelaunch ping refuses launch', async
   }
 });
 
+test('readable pending arriving on final prelaunch ping refuses launch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-readable-race-'));
+  const path = join(dir, 'worker.next.lock');
+  let server, socket;
+  try {
+    const original = await fixtureIdentity(dir);
+    const incumbent = { ...original, buildId: 'a'.repeat(64) };
+    const lock = YAML.stringify(incumbent);
+    const pending = YAML.stringify({ ...original, pid: process.pid, token: randomUUID(), replaces: incumbent.token });
+    socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${incumbent.token}.sock`);
+    let pings = 0, launches = 0;
+    server = createServer(connection => {
+      if (++pings === 2) writeFileSync(path, pending);
+      connection.end(`${incumbent.token}\n`);
+    });
+    writeFileSync(join(dir, 'worker.lock'), lock);
+    server.listen(socket); await once(server, 'listening');
+    await assert.rejects(ensureWorker(dir, { retries: 0, spawnWorker: () => { launches++; throw new Error('unsafe launch'); } }), /pending.*owner.*unknown|pending.*changed/i);
+    assert.equal(pings, 2);
+    assert.equal(launches, 0);
+    assert.equal(readFileSync(path, 'utf8'), pending);
+    assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), lock);
+    assert.equal(existsSync(join(dir, 'worker.handoff')), false);
+  } finally {
+    if (server?.listening) await new Promise(resolveClosed => server.close(resolveClosed));
+    if (socket) rmSync(socket, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('unresponsive compatible incumbent is probed once before refusing ownership', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-unresponsive-compatible-'));
   let server, socket;

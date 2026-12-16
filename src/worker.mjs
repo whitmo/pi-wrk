@@ -159,7 +159,9 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     const replacement = old && await ping(storeDir, old) ? old.token : null;
-    checkedPendingIdentity(storeDir);
+    const latestPending = checkedPendingIdentity(storeDir);
+    if (latestPending && (!pending || latestPending.token !== pending.token || !workerDefinitelyDead(latestPending)))
+      throw new Error('pending worker owner unknown; cannot safely launch another scheduler');
     let child, spawnError;
     try { child = launch(replacement); child.once('error', error => { spawnError = error; }); }
     catch (error) { attempts.push(errorText(error)); continue; }
