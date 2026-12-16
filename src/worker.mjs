@@ -48,9 +48,18 @@ function workerDefinitelyDead(owner) {
   catch (error) { return error.code === 'ESRCH'; }
 }
 
+const uuidToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function usableToken(owner) {
+  if (typeof owner?.token !== 'string') return false;
+  return (owner.protocolVersion === protocolVersion
+    ? uuidToken
+    : /^[a-zA-Z0-9_-]{1,128}$/).test(owner.token);
+}
+
 function ask(storeDir, owner, action = 'ping', timeoutMs = 400) {
   return new Promise(resolveReady => {
-    if (!owner?.token) return resolveReady(null);
+    if (!usableToken(owner)) return resolveReady(null);
     const socket = createConnection(socketPath(storeDir, owner.protocolVersion === protocolVersion ? owner.token : undefined));
     let data = '', settled = false;
     const finish = value => { if (!settled) { settled = true; clearTimeout(timer); socket.destroy(); resolveReady(value); } };
@@ -62,7 +71,10 @@ function ask(storeDir, owner, action = 'ping', timeoutMs = 400) {
     socket.on('close', () => finish(data.trim() || null));
   });
 }
-const ping = async (storeDir, owner, timeoutMs) => await ask(storeDir, owner, 'ping', timeoutMs) === owner?.token;
+const ping = async (storeDir, owner, timeoutMs) => {
+  const response = await ask(storeDir, owner, 'ping', timeoutMs);
+  return response !== null && response === owner.token;
+};
 const nextIdentity = storeDir => {
   try { return YAML.parse(readFileSync(join(storeDir, 'worker.next.lock'), 'utf8')); } catch { return null; }
 };
@@ -71,7 +83,7 @@ const nextIdentity = storeDir => {
 function replacementIdentityError(incumbent, successor) {
   const incumbentToken = incumbent?.token;
   const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
-  const token = value => display(value, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  const token = value => display(value, uuidToken);
   const build = value => display(value, /^[0-9a-f]{64}$/i);
   const protocol = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'unknown';
   const differences = [
@@ -119,7 +131,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
         const until = Date.now() + timeoutMs;
         while (Date.now() < until && !workerDefinitelyDead(next)) {
           if (await ping(storeDir, next, 100)) {
-            if (next.buildId !== buildId || next.replaces !== old.token) throw replacementIdentityError(old, next);
+            if (next.protocolVersion !== protocolVersion || next.buildId !== buildId || next.replaces !== old.token) throw replacementIdentityError(old, next);
             if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
             return;
           }
@@ -128,7 +140,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
         if (!workerDefinitelyDead(next)) throw new Error('replacement startup timed out; old worker remains serving');
       }
     } else if (old && !workerDefinitelyDead(old)) {
-      if (old.protocolVersion !== protocolVersion && await ask(storeDir, { ...old, protocolVersion: 2 }) === old.token) throw incompatibleWorker();
+      if (old.protocolVersion !== protocolVersion && await ping(storeDir, { ...old, protocolVersion: 2 })) throw incompatibleWorker();
       throw new Error('worker owner unresponsive or incompatible; let active jobs drain, then restart (cannot prove owner dead)');
     }
     else if (!old) {
