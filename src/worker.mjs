@@ -78,6 +78,16 @@ const ping = async (storeDir, owner, timeoutMs) => {
 const nextIdentity = storeDir => {
   try { return YAML.parse(readFileSync(join(storeDir, 'worker.next.lock'), 'utf8')); } catch { return null; }
 };
+const checkedPendingIdentity = storeDir => {
+  const pending = nextIdentity(storeDir);
+  if (pending) return pending;
+  try { lstatSync(join(storeDir, 'worker.next.lock')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error('pending worker owner unknown; cannot inspect lock', { cause: error });
+  }
+  throw new Error('pending worker owner unknown; cannot read lock');
+};
 
 // Lock values are untrusted: only fixed-format identities may appear in errors.
 function replacementIdentityError(incumbent, successor) {
@@ -109,17 +119,18 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
   const attempts = [];
   for (let attempt = 0; attempt <= retries; attempt++) {
     const old = identity(storeDir);
-    const pending = nextIdentity(storeDir);
+    const incumbentCompatible = old?.protocolVersion === protocolVersion && old.buildId === buildId;
+    if (incumbentCompatible && await ping(storeDir, old)) return;
+    const pending = checkedPendingIdentity(storeDir);
     if (pending && (!old || workerDefinitelyDead(old))) {
       if (await ping(storeDir, pending)) {
-        if (pending.buildId !== buildId) throw replacementIdentityError(null, pending);
-        if (!old) return; // Promotion is in progress; do not start a third scheduler.
+        if (pending.protocolVersion !== protocolVersion || pending.buildId !== buildId) throw replacementIdentityError(null, pending);
+        throw new Error('pending worker responsive but serving ownership unverified');
       }
       if (!workerDefinitelyDead(pending)) throw new Error('replacement owner unresponsive; cannot prove it is dead');
     }
-    if (old && await ping(storeDir, old)) {
+    if (old && !incumbentCompatible && await ping(storeDir, old)) {
       if (old.protocolVersion !== protocolVersion) throw incompatibleWorker();
-      if (old.buildId === buildId) return;
       const next = nextIdentity(storeDir);
       if (next && await ping(storeDir, next)) {
         if (next.protocolVersion !== protocolVersion || next.replaces !== old.token) throw replacementIdentityError(old, next);
@@ -148,6 +159,9 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
       catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     const replacement = old && await ping(storeDir, old) ? old.token : null;
+    const latestPending = checkedPendingIdentity(storeDir);
+    if (latestPending && (!pending || latestPending.token !== pending.token || !workerDefinitelyDead(latestPending)))
+      throw new Error('pending worker owner unknown; cannot safely launch another scheduler');
     let child, spawnError;
     try { child = launch(replacement); child.once('error', error => { spawnError = error; }); }
     catch (error) { attempts.push(errorText(error)); continue; }
