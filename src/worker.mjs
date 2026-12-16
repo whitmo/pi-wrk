@@ -104,6 +104,11 @@ function replacementIdentityError(incumbent, successor) {
   return new Error(`replacement identity mismatch: ${differences.join(', ')}; incumbent token=${token(incumbentToken)}; successor replaces=${token(successor?.replaces)}; caller expected protocol=${protocol(protocolVersion)}; successor observed protocol=${protocol(successor?.protocolVersion)}; caller expected build=${build(buildId)}; successor observed build=${build(successor?.buildId)}`);
 }
 
+function startupBuildError(owner) {
+  const observed = typeof owner?.buildId === 'string' && /^[0-9a-f]{64}$/i.test(owner.buildId) ? owner.buildId : 'unknown';
+  return new Error(`worker startup identity mismatch: build; caller expected build=${buildId}; observed build=${observed}`);
+}
+
 export async function ensureWorker(storeDir, { workerCommand = process.execPath, timeoutMs = 15000, spawnWorker = spawn, retries = 2 } = {}) {
   storeDir = resolve(storeDir);
   mkdirSync(storeDir, { recursive: true, mode: 0o700 });
@@ -174,6 +179,7 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
           if (replacement) throw replacementIdentityError(old, current);
           throw incompatibleWorker();
         }
+        if (!replacement && current.buildId !== buildId) throw startupBuildError(current);
         if (replacement) {
           if (current.replaces !== replacement || current.buildId !== buildId) throw replacementIdentityError(old, current);
           if (await ask(storeDir, old, 'handoff') !== 'handoff-ok') throw new Error('old worker refused safe handoff; it remains serving');
@@ -189,6 +195,10 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     }
     // No retry while a failed candidate remains alive or owns an unverified lock.
     const candidate = replacement ? nextIdentity(storeDir) : identity(storeDir);
+    if (candidate && !replacement && await ping(storeDir, candidate)) {
+      if (candidate.protocolVersion !== protocolVersion) throw incompatibleWorker();
+      if (candidate.buildId !== buildId) throw startupBuildError(candidate);
+    }
     if (candidate && !workerDefinitelyDead(candidate) && !await ping(storeDir, candidate))
       throw new Error(`worker startup failed, owner unverified; ${attempts.join('; ')}; see worker.log`);
     await delay(100);

@@ -9,7 +9,7 @@ import YAML from 'yaml';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:net';
+import { createServer, createConnection } from 'node:net';
 import { runWorker, ensureWorker, ensureFileInWorker } from '../src/worker.mjs';
 import { createRunners } from '../src/runners.mjs';
 import { createJobWorkspace } from '../src/workspaces.mjs';
@@ -713,6 +713,79 @@ test('detached worker waits out a recent unverifiable lock and becomes ready', a
       await closed;
     }
     rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('non-replacement startup build rejects competing owners without touching them', async () => {
+  for (const [label, observedBuild, spawnError] of [
+    ['different', 'a'.repeat(64), false],
+    ['missing', undefined, false],
+    ['malformed', 'unsafe\nvalue', false],
+    ['failed launch', 'a'.repeat(64), true],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'wrk-start-build-'));
+    const lock = join(dir, 'worker.lock');
+    let child, server, socket;
+    try {
+      const expected = (await fixtureIdentity(dir)).buildId;
+      assert.notEqual(observedBuild, expected);
+      const token = randomUUID();
+      socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${token}.sock`);
+      let handoffs = 0, launches = 0, lockBytes;
+      server = createServer(connection => {
+        connection.on('data', () => { handoffs++; connection.end('handoff-ok\n'); });
+        setTimeout(() => { if (!connection.destroyed) connection.end(`${token}\n`); }, 5);
+      });
+      await assert.rejects(ensureWorker(dir, { timeoutMs: 2000, retries: 2, spawnWorker: () => {
+        launches++;
+        child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+        server.listen(socket, () => {
+          lockBytes = YAML.stringify({ pid: child.pid, token, protocolVersion: 3, ...(observedBuild === undefined ? {} : { buildId: observedBuild }) });
+          writeFileSync(lock, lockBytes);
+          if (spawnError) child.emit('error', new Error('simulated launch failure'));
+        });
+        return child;
+      } }), error => {
+        assert.match(error.message, new RegExp(`caller expected build=${expected}; observed build=${observedBuild && /^[0-9a-f]{64}$/i.test(observedBuild) ? observedBuild : 'unknown'}`));
+        assert.doesNotMatch(error.message, /unsafe|value|replacement/);
+        return true;
+      }, label);
+      assert.equal(launches, 1, label);
+      assert.equal(readFileSync(lock, 'utf8'), lockBytes, label);
+      assert.equal(child.exitCode, null, label);
+      assert.equal(handoffs, 0, label);
+      assert.equal(existsSync(socket), true, label);
+      assert.equal(await new Promise((resolvePing, reject) => {
+        const connection = createConnection(socket);
+        connection.on('data', data => resolvePing(data.toString().trim()));
+        connection.on('error', reject);
+      }), token, label);
+    } finally {
+      if (child?.exitCode === null && child.signalCode === null) {
+        child.ref(); const closed = once(child, 'close'); child.kill('SIGTERM'); await closed;
+      }
+      if (server?.listening) await new Promise(resolveClosed => server.close(resolveClosed));
+      if (socket) rmSync(socket, { force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('non-replacement startup build accepts a real same-build worker', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-start-healthy-'));
+  let child;
+  try {
+    const expected = (await fixtureIdentity(dir)).buildId;
+    await ensureWorker(dir, { timeoutMs: 4000, spawnWorker: (command, args, options) => {
+      child = spawn(command, args, options); return child;
+    } });
+    assert.equal(YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8')).buildId, expected);
+    assert.ok(child?.pid);
+  } finally {
+    if (child?.exitCode === null && child.signalCode === null) {
+      child.ref(); const closed = once(child, 'close'); child.kill('SIGTERM'); await closed;
+    }
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
