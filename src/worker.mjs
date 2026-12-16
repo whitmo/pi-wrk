@@ -37,22 +37,26 @@ function socketPath(storeDir, token) {
 }
 const errorText = error => error instanceof Error ? error.message : String(error);
 
+function unknownOwner(message, cause) {
+  return Object.assign(new Error(message, cause ? { cause } : undefined), { code: 'WORKER_OWNER_UNKNOWN' });
+}
+
 function lifecycleIdentity(storeDir, name, label) {
   const path = join(storeDir, name);
   let entry;
   try { entry = lstatSync(path); }
   catch (error) {
     if (error.code === 'ENOENT') return null;
-    throw new Error(`${label} owner unknown; cannot inspect lock`, { cause: error });
+    throw unknownOwner(`${label} owner unknown; cannot inspect lock`, error);
   }
-  if (!entry.isFile()) throw new Error(`${label} owner unknown; cannot inspect lock (non-regular entry)`);
+  if (!entry.isFile()) throw unknownOwner(`${label} owner unknown; cannot inspect lock (non-regular entry)`);
   let fd, contents;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     if (!fstatSync(fd).isFile()) throw new Error('non-regular descriptor');
     contents = readFileSync(fd, 'utf8');
   } catch (error) {
-    throw new Error(`${label} owner unknown; cannot inspect lock`, { cause: error });
+    throw unknownOwner(`${label} owner unknown; cannot inspect lock`, error);
   } finally { if (fd !== undefined) closeSync(fd); }
   try { return YAML.parse(contents); } catch { return null; }
 }
@@ -260,11 +264,20 @@ async function ownWorker(storeDir, replaces) {
   const sock = socketPath(storeDir, token);
   const reclaim = join(storeDir, 'worker.reclaim.lock');
   const staging = join(storeDir, `worker.${token}.stage`);
+  let stagedFile;
+  let published = false;
   const owned = (name) => {
     try { return lifecycleIdentity(storeDir, name, name === lockName ? 'worker' : 'pending worker')?.token === token; }
     catch { return false; } // Unknown ownership never authorizes unlink.
   };
-  const removeOwned = name => { if (owned(name)) unlinkSync(join(storeDir, name)); };
+  const removeOwned = name => {
+    if (!owned(name)) return;
+    if (name === lockName && published) {
+      const entry = lstatSync(join(storeDir, name));
+      if (entry.dev !== stagedFile?.dev || entry.ino !== stagedFile?.ino) return;
+    }
+    unlinkSync(join(storeDir, name));
+  };
   for (;;) {
     try {
       const fd = openSync(lock, 'wx', 0o600);
@@ -333,20 +346,38 @@ async function ownWorker(storeDir, replaces) {
     try { await new Promise(ok => server.close(ok)); } catch (error) { failure ??= error; }
     attempt(() => { try { unlinkSync(sock); } catch (error) { if (error.code !== 'ENOENT') throw error; } });
     attempt(() => removeOwned(replaces ? 'worker.next.lock' : lockName));
-    if (promoted) attempt(() => removeOwned(lockName));
-    attempt(() => { try { unlinkSync(staging); } catch (error) { if (error.code !== 'ENOENT') throw error; } });
+    if (published) attempt(() => removeOwned(lockName));
+    attempt(() => {
+      if (!stagedFile) return;
+      const current = lstatSync(staging);
+      if (current.isFile() && current.dev === stagedFile.dev && current.ino === stagedFile.ino) unlinkSync(staging);
+    });
     if (failure) throw failure;
   };
   const promote = () => {
     if (!replaces || promoted) return;
-    if (nextIdentity(storeDir)?.token !== token) throw new Error('pending worker owner unknown; cannot promote');
-    const fd = openSync(staging, 'wx', 0o600);
-    try { writeFileSync(fd, YAML.stringify({ pid: process.pid, token, protocolVersion, buildId, replaces, startedAt: Date.now() })); }
-    finally { closeSync(fd); }
-    try { linkSync(staging, join(storeDir, lockName)); }
-    catch (error) { if (error.code !== 'EEXIST' || identity(storeDir)?.token !== token) throw error; }
+    if (nextIdentity(storeDir)?.token !== token) throw unknownOwner('pending worker owner unknown; cannot promote');
+    if (!stagedFile) {
+      const fd = openSync(staging, 'wx', 0o600);
+      try {
+        stagedFile = fstatSync(fd);
+        writeFileSync(fd, YAML.stringify({ pid: process.pid, token, protocolVersion, buildId, replaces, startedAt: Date.now() }));
+      } finally { closeSync(fd); }
+    }
+    if (!published) {
+      const source = lstatSync(staging);
+      if (!source.isFile() || source.dev !== stagedFile.dev || source.ino !== stagedFile.ino)
+        throw unknownOwner('pending worker owner unknown; staging source changed');
+      try { linkSync(staging, join(storeDir, lockName)); }
+      catch (error) { if (error.code !== 'EEXIST' || identity(storeDir)?.token !== token) throw error; }
+      published = true;
+    }
+    const target = lstatSync(join(storeDir, lockName));
+    if (target.dev !== stagedFile.dev || target.ino !== stagedFile.ino ||
+        nextIdentity(storeDir)?.token !== token || identity(storeDir)?.token !== token)
+      throw unknownOwner('pending worker owner unknown; cannot verify promotion');
     promoted = true;
-    if (nextIdentity(storeDir)?.token === token) unlinkSync(lock);
+    unlinkSync(lock);
   };
   return { release, promote, token, get promoted() { return promoted; }, get draining() { return draining; }, resume() { draining = false; } };
 }
@@ -478,17 +509,21 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       }
     }
     while (!signal?.aborted) {
-      // Only the current worker reads the shared FIFOs; the replacement waits
-      // until promotion, and the draining incumbent releases its readers.
-      if (ownership && !ownership.draining && (!replaces || identity(storeDir)?.token === ownership.token)) {
+      // Inspect once before any eligibility decision. Unsafe ownership holds
+      // admissions but must never cancel the runners already in this process.
+      let incumbent, incumbentUnknown = false;
+      try { incumbent = ownership ? identity(storeDir) : null; }
+      catch { incumbentUnknown = true; }
+      if (ownership && !incumbentUnknown && !ownership.draining && (!replaces || incumbent?.token === ownership.token)) {
         fileIn ??= createPipeBroker(storeDir);
         try { fileIn.poll(); } catch (error) { console.error(`file-in poll failed: ${error}`); }
       } else if (fileIn) { fileIn.close(); fileIn = undefined; }
+      let drainUnknown = false;
       if (ownership?.draining) {
         let next;
         try { next = nextIdentity(storeDir); }
-        catch { await delay(pollMs); continue; } // Keep active runners and drain state intact.
-        if (next && workerDefinitelyDead(next)) {
+        catch { drainUnknown = true; }
+        if (!drainUnknown && next && workerDefinitelyDead(next)) {
           // Only a proven-dead replacement permits resuming old admissions.
           ownership.resume();
           try { unlinkSync(join(storeDir, 'worker.handoff')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -497,31 +532,24 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
               notice(update(job.id, { status: 'uncertain', error: 'replacement lost its active runner; operator resolution required' }));
         }
       }
-      if (replaces) {
+      let admissionUnknown = incumbentUnknown || drainUnknown;
+      if (replaces && !ownership.promoted) {
         let pending;
         try { pending = nextIdentity(storeDir); }
-        catch { await delay(pollMs); continue; } // Do not admit or abort active work.
-        if (!ownership.promoted && pending?.token !== ownership.token) {
-          await delay(pollMs); continue;
-        }
-        if (!identity(storeDir)) {
-          try { ownership.promote(); }
-          catch (error) { if (!/pending worker owner unknown/.test(error.message)) throw error; await delay(pollMs); continue; }
-        }
-        try {
-          if (identity(storeDir)?.token !== ownership.token && identity(storeDir)?.token !== replaces) {
-            await delay(pollMs); continue;
+        catch { admissionUnknown = true; }
+        if (pending?.token !== ownership.token) admissionUnknown = true;
+        if (!admissionUnknown && !incumbent) {
+          try { ownership.promote(); incumbent = identity(storeDir); }
+          catch (error) {
+            if (error.code !== 'WORKER_OWNER_UNKNOWN') throw error;
+            admissionUnknown = true;
           }
-        } catch { await delay(pollMs); continue; }
+        }
       }
-      let current;
-      try { current = replaces ? identity(storeDir) : null; }
-      catch { await delay(pollMs); continue; }
-      if (replaces && current?.token === replaces && !await ping(storeDir, current, 100)) {
-        if (workerDefinitelyDead(current)) throw new Error('old worker lost during drain; replacement must stop before scheduling further work');
-        // An unresponsive but live incumbent is not evidence its runners ended.
-        await delay(pollMs);
-        continue;
+      if (replaces && !admissionUnknown && incumbent?.token !== ownership.token && incumbent?.token !== replaces) admissionUnknown = true;
+      if (replaces && !admissionUnknown && incumbent?.token === replaces && !await ping(storeDir, incumbent, 100)) {
+        if (workerDefinitelyDead(incumbent)) throw new Error('old worker lost during drain; replacement must stop before scheduling further work');
+        admissionUnknown = true;
       }
       const jobs = store.listWorkerJobs(storeDir);
       for (const job of jobs) {
@@ -547,7 +575,7 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
         if (!conditionMatches(job, predecessor)) { notice(update(job.id, { status: 'skipped', error: `Condition ${job.condition} not satisfied by predecessor ${predecessor.id} (${predecessor.status}${predecessor.verdict ? `, verdict ${predecessor.verdict}` : ', no semantic verdict'})`, finishedAt: new Date().toISOString() })); settleWorkspace(job); }
       }
       // Unknown mutations may still be active. Do not launch even unrelated work until resolved.
-      if (store.listWorkerJobs(storeDir).some(j => j.status === 'uncertain')) { await delay(pollMs); continue; }
+      if (admissionUnknown || store.listWorkerJobs(storeDir).some(j => j.status === 'uncertain')) { await delay(pollMs); continue; }
       const queued = store.listWorkerJobs(storeDir).filter(j => j.status === 'queued' && j.request.runner !== 'btw' && (!j.handoff || j.handoff.ready === true));
       const busyQueues = new Set(jobs.filter(j => ['running', 'routing'].includes(j.status)).map(j => j.request.queue).filter(Boolean));
       for (const job of queued.reverse()) {
@@ -562,7 +590,15 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
         }
         if (launch(job) && job.request.queue) busyQueues.add(job.request.queue);
       }
-      if (ownership?.draining && active.size === 0 && await ping(storeDir, nextIdentity(storeDir), 100)) break;
+      if (ownership?.draining && active.size === 0 && !drainUnknown) {
+        let next;
+        try { next = nextIdentity(storeDir); }
+        catch { /* keep draining; ownership is unknown */ }
+        if (next && await ping(storeDir, next, 100)) {
+          try { if (nextIdentity(storeDir)?.token === next.token) break; }
+          catch { /* pending changed during ping */ }
+        }
+      }
       await delay(pollMs);
     }
     for (const controller of active.values()) controller.abort();
