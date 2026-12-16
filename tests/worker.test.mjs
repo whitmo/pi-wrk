@@ -722,6 +722,7 @@ test('non-replacement startup build rejects competing owners without touching th
     ['missing', undefined, false],
     ['malformed', 'unsafe\nvalue', false],
     ['failed launch', 'a'.repeat(64), true],
+    ['failed launch transient ping', 'a'.repeat(64), true],
   ]) {
     const dir = mkdtempSync(join(tmpdir(), 'wrk-start-build-'));
     const lock = join(dir, 'worker.lock');
@@ -731,13 +732,14 @@ test('non-replacement startup build rejects competing owners without touching th
       assert.notEqual(observedBuild, expected);
       const token = randomUUID();
       socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${token}.sock`);
-      let handoffs = 0, launches = 0, lockBytes;
+      let handoffs = 0, launches = 0, pings = 0, lockBytes;
       server = createServer(connection => {
         connection.on('data', () => { handoffs++; connection.end('handoff-ok\n'); });
-        setTimeout(() => { if (!connection.destroyed) connection.end(`${token}\n`); }, 5);
+        if (label === 'failed launch transient ping' && ++pings === 1) connection.end();
+        else setTimeout(() => { if (!connection.destroyed) connection.end(`${token}\n`); }, 5);
       });
       await assert.rejects(ensureWorker(dir, { timeoutMs: 2000, retries: 2, spawnWorker: () => {
-        launches++;
+        assert.equal(++launches, 1, 'do not retry against a competing owner');
         child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
         server.listen(socket, () => {
           lockBytes = YAML.stringify({ pid: child.pid, token, protocolVersion: 3, ...(observedBuild === undefined ? {} : { buildId: observedBuild }) });
@@ -746,13 +748,17 @@ test('non-replacement startup build rejects competing owners without touching th
         });
         return child;
       } }), error => {
-        assert.match(error.message, new RegExp(`caller expected build=${expected}; observed build=${observedBuild && /^[0-9a-f]{64}$/i.test(observedBuild) ? observedBuild : 'unknown'}`));
+        if (label === 'failed launch transient ping') assert.match(error.message, /owner unverified/);
+        else assert.match(error.message, new RegExp(`caller expected build=${expected}; observed build=${observedBuild && /^[0-9a-f]{64}$/i.test(observedBuild) ? observedBuild : 'unknown'}`));
         assert.doesNotMatch(error.message, /unsafe|value|replacement/);
         return true;
       }, label);
       assert.equal(launches, 1, label);
       assert.equal(readFileSync(lock, 'utf8'), lockBytes, label);
       assert.equal(child.exitCode, null, label);
+      assert.equal(child.signalCode, null, label);
+      assert.equal(child.killed, false, label);
+      assert.doesNotThrow(() => process.kill(child.pid, 0), label);
       assert.equal(handoffs, 0, label);
       assert.equal(existsSync(socket), true, label);
       assert.equal(await new Promise((resolvePing, reject) => {

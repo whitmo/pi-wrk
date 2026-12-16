@@ -90,11 +90,11 @@ const checkedPendingIdentity = storeDir => {
 };
 
 // Lock values are untrusted: only fixed-format identities may appear in errors.
+const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
+const build = value => display(value, /^[0-9a-f]{64}$/i);
 function replacementIdentityError(incumbent, successor) {
   const incumbentToken = incumbent?.token;
-  const display = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : 'unknown';
   const token = value => display(value, uuidToken);
-  const build = value => display(value, /^[0-9a-f]{64}$/i);
   const protocol = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'unknown';
   const differences = [
     ...(incumbent && successor?.replaces !== incumbentToken ? ['ownership'] : []),
@@ -105,8 +105,7 @@ function replacementIdentityError(incumbent, successor) {
 }
 
 function startupBuildError(owner) {
-  const observed = typeof owner?.buildId === 'string' && /^[0-9a-f]{64}$/i.test(owner.buildId) ? owner.buildId : 'unknown';
-  return new Error(`worker startup identity mismatch: build; caller expected build=${buildId}; observed build=${observed}`);
+  return new Error(`worker startup identity mismatch: build; caller expected build=${build(buildId)}; observed build=${build(owner?.buildId)}`);
 }
 
 export async function ensureWorker(storeDir, { workerCommand = process.execPath, timeoutMs = 15000, spawnWorker = spawn, retries = 2 } = {}) {
@@ -195,12 +194,15 @@ export async function ensureWorker(storeDir, { workerCommand = process.execPath,
     }
     // No retry while a failed candidate remains alive or owns an unverified lock.
     const candidate = replacement ? nextIdentity(storeDir) : identity(storeDir);
-    if (candidate && !replacement && await ping(storeDir, candidate)) {
-      if (candidate.protocolVersion !== protocolVersion) throw incompatibleWorker();
-      if (candidate.buildId !== buildId) throw startupBuildError(candidate);
+    if (candidate) {
+      const responsive = await ping(storeDir, candidate);
+      if (responsive && !replacement) {
+        if (candidate.protocolVersion !== protocolVersion) throw incompatibleWorker();
+        if (candidate.buildId !== buildId) throw startupBuildError(candidate);
+      }
+      if (!responsive && !workerDefinitelyDead(candidate))
+        throw new Error(`worker startup failed, owner unverified; ${attempts.join('; ')}; see worker.log`);
     }
-    if (candidate && !workerDefinitelyDead(candidate) && !await ping(storeDir, candidate))
-      throw new Error(`worker startup failed, owner unverified; ${attempts.join('; ')}; see worker.log`);
     await delay(100);
   }
   throw new Error(`worker startup failed after ${retries + 1} attempts: ${attempts.join('; ')}; see ${join(storeDir, 'worker.log')}`);
