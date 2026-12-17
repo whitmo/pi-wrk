@@ -321,7 +321,7 @@ async function ownWorker(storeDir, replaces) {
       try {
         const message = JSON.parse(data.toString());
         // A promoted replacement is also an incumbent; only the worker.lock owner can hand off.
-        if (message.token === token && message.action === 'handoff' && identity(storeDir)?.token === token) {
+        if (message.token === token && message.action === 'handoff' && (!replaces || promoted) && identity(storeDir)?.token === token) {
           const next = nextIdentity(storeDir);
           if (next?.replaces === token && next.protocolVersion === protocolVersion && next.buildId && next.token && await ping(storeDir, next)) {
             const marker = join(storeDir, 'worker.handoff');
@@ -335,7 +335,12 @@ async function ownWorker(storeDir, replaces) {
       connection.end('handoff-refused\n');
     });
     // Token-only ping remains available for compatibility probes.
-    setTimeout(() => { if (!requested && !connection.destroyed) connection.end(`${token}\n`); }, 10).unref();
+    setTimeout(() => {
+      if (!requested && !connection.destroyed) {
+        if (published && !promoted) connection.destroy();
+        else connection.end(`${token}\n`);
+      }
+    }, 10).unref();
   });
   try { await new Promise((ok, fail) => server.once('error', fail).listen(sock, ok)); }
   catch (error) { try { removeOwned(replaces ? 'worker.next.lock' : lockName); } catch { /* preserve listen failure */ } throw error; }
@@ -380,8 +385,10 @@ async function ownWorker(storeDir, replaces) {
       catch (error) { if (error.code !== 'EEXIST' || identity(storeDir)?.token !== token) throw error; }
       published = true;
     }
-    const target = lstatSync(join(storeDir, lockName));
-    if (target.dev !== stagedFile.dev || target.ino !== stagedFile.ino ||
+    let target;
+    try { target = lstatSync(join(storeDir, lockName)); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!target || target.dev !== stagedFile.dev || target.ino !== stagedFile.ino ||
         nextIdentity(storeDir)?.token !== token || identity(storeDir)?.token !== token)
       throw unknownOwner('pending worker owner unknown; cannot verify promotion');
     promoted = true;
@@ -433,7 +440,17 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
   function launch(job) {
     const startStatus = job.request.runner === 'router' ? 'routing' : 'running';
     job = injectedStore ? store.claimQueuedJob(storeDir, job.id, { leaseMs, startStatus })
-      : store.claimScheduledJob(storeDir, job.id, { leaseMs, startStatus, concurrency });
+      : store.claimScheduledJob(storeDir, job.id, { leaseMs, startStatus, concurrency, eligible: () => {
+        try {
+          const current = identity(storeDir);
+          if (replaces) {
+            if (!ownership.promoted && nextIdentity(storeDir)?.token !== ownership.token) return false;
+            return current?.token === ownership.token || current?.token === replaces;
+          }
+          if (ownership.draining && nextIdentity(storeDir)?.token === null) return false;
+          return current?.token === ownership.token;
+        } catch { return false; }
+      } });
     if (!job) return false; // Cancellation or owner expiry won the claim.
     const controller = new AbortController();
     active.set(job.id, controller);
@@ -556,8 +573,12 @@ export async function runWorker({ storeDir, pollMs = 100, leaseMs = 15000, concu
       }
       if (replaces && !admissionUnknown && incumbent?.token !== ownership.token && incumbent?.token !== replaces) admissionUnknown = true;
       if (replaces && !admissionUnknown && incumbent?.token === replaces && !await ping(storeDir, incumbent, 100)) {
-        if (workerDefinitelyDead(incumbent)) throw new Error('old worker lost during drain; replacement must stop before scheduling further work');
-        admissionUnknown = true;
+        let refreshed;
+        try { refreshed = identity(storeDir); }
+        catch { admissionUnknown = true; }
+        if (refreshed?.token === replaces && workerDefinitelyDead(refreshed))
+          throw new Error('old worker lost during drain; replacement must stop before scheduling further work');
+        admissionUnknown = true; // Absence is considered by promotion on the next poll.
       }
       // The ping yielded to other processes. Recheck before any job claim.
       if (replaces && !ownership.promoted) {

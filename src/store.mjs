@@ -278,13 +278,14 @@ function lockedJob(storeDir, id, action) {
   finally { closeSync(fd); unlinkSync(lock); }
 }
 
-export function claimQueuedJob(storeDir, id, { leaseMs = 15000, startStatus = 'running' } = {}) {
+export function claimQueuedJob(storeDir, id, { leaseMs = 15000, startStatus = 'running', eligible } = {}) {
   jobId(id);
   if (!['running', 'routing'].includes(startStatus)) throw new Error('invalid start status');
   return lockedJob(storeDir, id, () => {
     const job = existingJob(storeDir, id);
     if (job.status !== 'queued' || isCancelRequested(storeDir, id) ||
-        job.request.lifetime !== 'independent' && !ownerAlive(storeDir, job.ownerId, { leaseMs })) return null;
+        job.request.lifetime !== 'independent' && !ownerAlive(storeDir, job.ownerId, { leaseMs }) ||
+        eligible && !eligible()) return null;
     const { verdict: _verdict, ...storedJob } = job;
     const next = { ...storedJob, status: startStatus, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     atomic(location(storeDir, 'jobs', `${id}.yaml`), next);
@@ -328,7 +329,7 @@ export function reacquireSchedulerSlot(storeDir, id, concurrency) {
   });
 }
 
-export function claimScheduledJob(storeDir, id, { leaseMs = 15000, startStatus = 'running', concurrency = 3 } = {}) {
+export function claimScheduledJob(storeDir, id, { leaseMs = 15000, startStatus = 'running', concurrency = 3, eligible } = {}) {
   jobId(id);
   return withScheduler(storeDir, () => {
     const jobs = listWorkerJobs(storeDir);
@@ -342,7 +343,7 @@ export function claimScheduledJob(storeDir, id, { leaseMs = 15000, startStatus =
       const parent = existingJob(storeDir, candidate.parentId);
       if (!['running', 'routing'].includes(parent.status)) return null;
     }
-    return claimQueuedJob(storeDir, id, { leaseMs, startStatus });
+    return claimQueuedJob(storeDir, id, { leaseMs, startStatus, eligible });
   });
 }
 

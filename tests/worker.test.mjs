@@ -205,7 +205,7 @@ test('lifecycle drain FIFO preserves active runner', async () => {
   }
 });
 
-async function promotionFixture(unsafe, occupiedStage = false, pingRace = false) {
+async function promotionFixture({ unsafe = false, occupiedStage = false, pingRace = false, claimRace = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'wrk-promote-fifo-'));
   const identity = await fixtureIdentity(dir);
   const old = { ...identity, buildId: 'a'.repeat(64) };
@@ -253,14 +253,33 @@ async function promotionFixture(unsafe, occupiedStage = false, pingRace = false)
       writeFileSync(pending, YAML.stringify(successor));
       await until(() => getJob(dir, delayedJob.id).status === 'succeeded', 1500);
     }
+    if (claimRace) {
+      const queued = admitJob(dir, { ownerId: 'owner', projectRoot: dir, cwd: dir,
+        request: { runner: 'shell', prompt: '', lifetime: 'independent', options: { command: 'printf resumed' } } });
+      const jobGate = join(dir, 'jobs', `${queued.id}.lock`);
+      writeFileSync(jobGate, 'fixture', { flag: 'wx' });
+      try {
+        await until(() => existsSync(join(dir, 'scheduler.lock')), 1500);
+        rmSync(pending); specialLock(dir, 'worker.next.lock');
+      } finally { rmSync(jobGate); }
+      await new Promise(resolve => setTimeout(resolve, 75));
+      assert.equal(getJob(dir, queued.id).status, 'queued');
+      rmSync(pending); writeFileSync(pending, YAML.stringify(successor));
+      await until(() => getJob(dir, queued.id).status === 'succeeded', 1500);
+    }
     if (occupiedStage) writeFileSync(stage, 'fixture-owned');
     if (unsafe) { rmSync(pending); specialLock(dir, 'worker.next.lock'); }
-    if (!pingRace) rmSync(lock); // Only the fixture-owned incumbent lock is released.
-    if (pingRace) { /* pre-promotion admission has been checked above */ }
+    if (!pingRace && !claimRace) rmSync(lock); // Only the fixture-owned incumbent lock is released.
+    if (pingRace || claimRace) { /* pre-promotion admission has been checked above */ }
     else if (occupiedStage) {
       const closed = once(child, 'close');
-      const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
-      try { await closed; } finally { clearTimeout(timer); }
+      let forced = false;
+      const timer = setTimeout(() => { forced = true; child.kill('SIGKILL'); }, 2000);
+      let status;
+      try { status = await closed; } finally { clearTimeout(timer); }
+      assert.equal(forced, false, 'successor blocked before promotion');
+      assert.deepEqual(status, [2, null], 'exclusive staging creation must fail');
+      assert.match(stderr, /EEXIST/);
       assert.equal(readFileSync(stage, 'utf8'), 'fixture-owned');
       assert.equal(existsSync(lock), false);
     } else if (unsafe) {
@@ -294,7 +313,7 @@ async function promotionFixture(unsafe, occupiedStage = false, pingRace = false)
         const timer = setTimeout(() => { forced = true; child.kill('SIGKILL'); }, 2000);
         try { await closed; } finally { clearTimeout(timer); }
       }
-      if (completed && successor && !unsafe && !occupiedStage && !pingRace)
+      if (completed && successor && !unsafe && !occupiedStage && !pingRace && !claimRace)
         releaseVerified = !existsSync(lock) && !existsSync(join(dir, `worker.${successor.token}.stage`)) && lstatSync(pending).isFIFO();
     } finally {
       if (server?.listening) await new Promise(resolve => server.close(resolve));
@@ -302,15 +321,16 @@ async function promotionFixture(unsafe, occupiedStage = false, pingRace = false)
     }
     if (completed) {
       assert.equal(forced, false, 'successor did not stop promptly');
-      if (!unsafe && !occupiedStage && !pingRace) assert.equal(releaseVerified, true, 'promoted lock/stage must be released; FIFO preserved');
+      if (!unsafe && !occupiedStage && !pingRace && !claimRace) assert.equal(releaseVerified, true, 'promoted lock/stage must be released; FIFO preserved');
     }
   }
 }
 
-test('lifecycle promotion regular control succeeds', () => promotionFixture(false));
-test('lifecycle promotion FIFO refuses untrusted source', () => promotionFixture(true));
-test('lifecycle promotion preserves foreign staging entry', () => promotionFixture(false, true));
-test('lifecycle successor rechecks pending after incumbent ping', () => promotionFixture(false, false, true));
+test('lifecycle promotion regular control succeeds', () => promotionFixture());
+test('lifecycle promotion FIFO refuses untrusted source', () => promotionFixture({ unsafe: true }));
+test('lifecycle promotion preserves foreign staging entry', () => promotionFixture({ occupiedStage: true }));
+test('lifecycle successor rechecks pending after incumbent ping', () => promotionFixture({ pingRace: true }));
+test('lifecycle successor rechecks pending inside serialized claim', () => promotionFixture({ claimRace: true }));
 
 async function until(predicate, timeoutMs = 500) {
   for (let n = 0; n < timeoutMs / 5; n++) {
