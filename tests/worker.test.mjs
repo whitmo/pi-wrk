@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, 
 import { admitJob, getJob, readJobOutput, requestCancel, touchOwner } from '../src/store.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -46,6 +46,291 @@ async function running(f, runners, options = {}) {
   const work = runWorker({ storeDir: '/unused', store: f?.store, runners, concurrency: 2, pollMs: 5, signal: stop.signal, ...options });
   return { stop: async () => { stop.abort(); await work; } };
 }
+
+function specialLock(dir, name) {
+  const path = join(dir, name);
+  assert.equal(spawnSync('mkfifo', [path]).status, 0);
+  return path;
+}
+
+function boundedWorker(script, dir) {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, dir], { encoding: 'utf8', timeout: 2000 });
+  assert.equal(result.error?.code, undefined, `child blocked: ${result.error}`);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /worker owner unknown/i);
+}
+
+test('special incumbent FIFO rejects ensureWorker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-incumbent-fifo-'));
+  try {
+    const path = specialLock(dir, 'worker.lock');
+    boundedWorker(`import { ensureWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+      import { writeFileSync } from 'node:fs';
+      try { await ensureWorker(process.argv[1], { spawnWorker: () => { writeFileSync(process.argv[1] + '/launched', 'yes'); throw Error('unsafe launch'); } }); }
+      catch (error) { console.log(error.message); }`, dir);
+    assert.equal(lstatSync(path).isFIFO(), true);
+    assert.equal(existsSync(join(dir, 'launched')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('special incumbent FIFO rejects runWorker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-incumbent-fifo-'));
+  try {
+    const path = specialLock(dir, 'worker.lock');
+    boundedWorker(`import { runWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+      try { await runWorker({ storeDir: process.argv[1] }); } catch (error) { console.log(error.message); }`, dir);
+    assert.equal(lstatSync(path).isFIFO(), true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+async function replacementChild(script, dir) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', data => { stdout += data; });
+  child.stderr.on('data', data => { stderr += data; });
+  const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
+  try {
+    const [code, signal] = await once(child, 'close');
+    assert.equal(signal, null, `child timed out: ${stderr}`);
+    assert.equal(code, 0, stderr || stdout);
+    return stdout;
+  } finally { clearTimeout(timer); }
+}
+
+test('lifecycle pending FIFO refuses replacement acquisition', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-pending-lifecycle-'));
+  const stop = new AbortController();
+  const incumbent = runWorker({ storeDir: dir, signal: stop.signal, pollMs: 5 });
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const record = readFileSync(join(dir, 'worker.lock'), 'utf8');
+    const fifo = specialLock(dir, 'worker.next.lock');
+    const stdout = await replacementChild(`import { runWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+      try { await runWorker({ storeDir: process.argv[1], replaces: ${JSON.stringify('TOKEN')}, pollMs: 5 }); }
+      catch (error) { console.log(error.message); }`.replace('TOKEN', YAML.parse(record).token), dir);
+    assert.match(stdout, /pending worker owner unknown/i);
+    assert.equal(lstatSync(fifo).isFIFO(), true);
+    assert.equal(readFileSync(join(dir, 'worker.lock'), 'utf8'), record);
+    await ensureWorker(dir, { spawnWorker: () => { throw Error('extra scheduler'); } });
+  } finally { stop.abort(); await incumbent; rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('lifecycle malformed regular pending refuses replacement without special-file error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-malformed-lifecycle-'));
+  const stop = new AbortController();
+  const work = runWorker({ storeDir: dir, signal: stop.signal, pollMs: 5 });
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const owner = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
+    const path = join(dir, 'worker.next.lock');
+    writeFileSync(path, 'pid: &owner 12\ncopy: *missing\n');
+    utimesSync(path, new Date(0), new Date(0));
+    const output = await replacementChild(`import { runWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+      try { await runWorker({ storeDir: process.argv[1], replaces: ${JSON.stringify(owner.token)}, pollMs: 5 }); }
+      catch (error) { console.log(error.message); }`, dir);
+    assert.match(output, /worker owner unknown; cannot prove it is dead/);
+    assert.doesNotMatch(output, /cannot inspect lock/);
+    assert.equal(readFileSync(path, 'utf8'), 'pid: &owner 12\ncopy: *missing\n');
+    await ensureWorker(dir, { spawnWorker: () => assert.fail('extra scheduler') });
+  } finally { stop.abort(); await work; rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('lifecycle shutdown FIFO releases independently', async () => {
+  if (!process.env.WORKER_FIFO_CHILD) {
+    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^lifecycle shutdown FIFO releases independently$', fileURLToPath(import.meta.url)],
+      { timeout: 2500, encoding: 'utf8', env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT')), WORKER_FIFO_CHILD: '1' } });
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error?.message);
+    assert.match(result.stdout, /^ok 1 - lifecycle shutdown FIFO releases independently/m);
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-shutdown-fifo-'));
+  const stop = new AbortController();
+  const work = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal });
+  try {
+    await until(() => existsSync(join(dir, 'worker.lock')));
+    const owner = YAML.parse(readFileSync(join(dir, 'worker.lock'), 'utf8'));
+    const fifo = specialLock(dir, 'worker.next.lock');
+    stop.abort(); await work;
+    assert.equal(existsSync(join(dir, 'worker.lock')), false);
+    assert.equal(lstatSync(fifo).isFIFO(), true);
+    const socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${owner.token}.sock`);
+    assert.equal(existsSync(socket), false);
+  } finally { stop.abort(); await work.catch(() => {}); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('lifecycle drain FIFO preserves active runner', async () => {
+  if (!process.env.WORKER_FIFO_CHILD) {
+    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^lifecycle drain FIFO preserves active runner$', fileURLToPath(import.meta.url)],
+      { timeout: 2500, encoding: 'utf8', env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT')), WORKER_FIFO_CHILD: '1' } });
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error?.message);
+    assert.match(result.stdout, /^ok 1 - lifecycle drain FIFO preserves active runner/m);
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-drain-fifo-'));
+  const held = admitJob(dir, { ownerId: 'owner', projectRoot: dir, cwd: dir,
+    request: { runner: 'agent', prompt: 'held', lifetime: 'independent' } });
+  let finish;
+  const stop = new AbortController();
+  const work = runWorker({ storeDir: dir, pollMs: 5, signal: stop.signal,
+    runners: { agent: async (job, { signal }) => { if (job.id === held.id) await new Promise(resolve => { finish = resolve; signal.addEventListener('abort', resolve, { once: true }); }); return {}; } } });
+  let server, socket;
+  try {
+    await until(() => getJob(dir, held.id).status === 'running');
+    const lock = join(dir, 'worker.lock');
+    const old = YAML.parse(readFileSync(lock, 'utf8'));
+    writeFileSync(lock, YAML.stringify({ ...old, buildId: 'a'.repeat(64) }));
+    const next = { ...old, token: randomUUID(), replaces: old.token };
+    socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${next.token}.sock`);
+    server = createServer(connection => setTimeout(() => connection.end(`${next.token}\n`), 10));
+    server.listen(socket); await once(server, 'listening');
+    writeFileSync(join(dir, 'worker.next.lock'), YAML.stringify(next));
+    await ensureWorker(dir, { spawnWorker: () => assert.fail('unexpected launch') });
+    await until(() => existsSync(join(dir, 'worker.handoff')));
+    rmSync(join(dir, 'worker.next.lock'));
+    const fifo = specialLock(dir, 'worker.next.lock');
+    const queued = admitJob(dir, { ownerId: 'owner', projectRoot: dir, cwd: dir,
+      request: { runner: 'agent', prompt: 'new', lifetime: 'independent' } });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(getJob(dir, held.id).status, 'running');
+    assert.equal(getJob(dir, queued.id).status, 'queued');
+    assert.equal(lstatSync(fifo).isFIFO(), true);
+    requestCancel(dir, held.id);
+    await until(() => getJob(dir, held.id).status === 'cancelled');
+    assert.equal(getJob(dir, queued.id).status, 'queued');
+  } finally {
+    finish?.(); stop.abort(); await work.catch(() => {});
+    if (server?.listening) await new Promise(resolve => server.close(resolve));
+    if (socket) rmSync(socket, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function promotionFixture({ unsafe = false, occupiedStage = false, pingRace = false, claimRace = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'wrk-promote-fifo-'));
+  const identity = await fixtureIdentity(dir);
+  const old = { ...identity, buildId: 'a'.repeat(64) };
+  const lock = join(dir, 'worker.lock');
+  const pending = join(dir, 'worker.next.lock');
+  writeFileSync(lock, YAML.stringify(old));
+  const socket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${old.token}.sock`);
+  let handoffs = 0, child, server, successor, completed = false, swapOnPing, delayedJob;
+  try {
+    server = createServer(connection => {
+      if (swapOnPing && handoffs) { const swap = swapOnPing; swapOnPing = null; swap(); }
+      connection.on('data', data => {
+        if (JSON.parse(data.toString()).action === 'handoff') {
+          handoffs++;
+          writeFileSync(join(dir, 'worker.handoff'), YAML.stringify({ old: old.token, next: YAML.parse(readFileSync(pending, 'utf8')).token }));
+          connection.end('handoff-ok\n');
+        }
+      });
+      setTimeout(() => { if (!connection.destroyed) connection.end(`${old.token}\n`); }, pingRace ? 40 : 10).unref();
+    });
+    server.listen(socket); await once(server, 'listening');
+    const script = `import { runWorker } from ${JSON.stringify(new URL('../src/worker.mjs', import.meta.url).href)};
+      const controller = new AbortController(); process.on('SIGTERM', () => controller.abort());
+      runWorker({ storeDir: process.argv[1], replaces: process.argv[2], pollMs: 40, signal: controller.signal })
+        .then(() => console.log('stopped'), error => { console.error(error.message); process.exitCode = 2; });`;
+    child = spawn(process.execPath, ['--input-type=module', '-e', script, dir, old.token], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    await until(() => { try { return Boolean(YAML.parse(readFileSync(pending, 'utf8'))?.token); } catch { return false; } }, 1500);
+    successor = YAML.parse(readFileSync(pending, 'utf8'));
+    await ensureWorker(dir, { spawnWorker: () => assert.fail('unexpected scheduler') });
+    await until(() => existsSync(join(dir, 'worker.handoff')));
+    assert.equal(handoffs, 1);
+    const stage = join(dir, `worker.${successor.token}.stage`);
+    if (pingRace) {
+      swapOnPing = () => {
+        rmSync(pending); specialLock(dir, 'worker.next.lock');
+        delayedJob = admitJob(dir, { ownerId: 'owner', projectRoot: dir, cwd: dir,
+          request: { runner: 'shell', prompt: '', lifetime: 'independent', options: { command: 'printf resumed' } } });
+      };
+      await until(() => delayedJob, 1500);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(getJob(dir, delayedJob.id).status, 'queued');
+      rmSync(pending);
+      writeFileSync(pending, YAML.stringify(successor));
+      await until(() => getJob(dir, delayedJob.id).status === 'succeeded', 1500);
+    }
+    if (claimRace) {
+      const queued = admitJob(dir, { ownerId: 'owner', projectRoot: dir, cwd: dir,
+        request: { runner: 'shell', prompt: '', lifetime: 'independent', options: { command: 'printf resumed' } } });
+      const jobGate = join(dir, 'jobs', `${queued.id}.lock`);
+      writeFileSync(jobGate, 'fixture', { flag: 'wx' });
+      try {
+        await until(() => existsSync(join(dir, 'scheduler.lock')), 1500);
+        rmSync(pending); specialLock(dir, 'worker.next.lock');
+      } finally { rmSync(jobGate); }
+      await new Promise(resolve => setTimeout(resolve, 75));
+      assert.equal(getJob(dir, queued.id).status, 'queued');
+      rmSync(pending); writeFileSync(pending, YAML.stringify(successor));
+      await until(() => getJob(dir, queued.id).status === 'succeeded', 1500);
+    }
+    if (occupiedStage) writeFileSync(stage, 'fixture-owned');
+    if (unsafe) { rmSync(pending); specialLock(dir, 'worker.next.lock'); }
+    if (!pingRace && !claimRace) rmSync(lock); // Only the fixture-owned incumbent lock is released.
+    if (pingRace || claimRace) { /* pre-promotion admission has been checked above */ }
+    else if (occupiedStage) {
+      const closed = once(child, 'close');
+      let forced = false;
+      const timer = setTimeout(() => { forced = true; child.kill('SIGKILL'); }, 2000);
+      let status;
+      try { status = await closed; } finally { clearTimeout(timer); }
+      assert.equal(forced, false, 'successor blocked before promotion');
+      assert.deepEqual(status, [2, null], 'exclusive staging creation must fail');
+      assert.match(stderr, /EEXIST/);
+      assert.equal(readFileSync(stage, 'utf8'), 'fixture-owned');
+      assert.equal(existsSync(lock), false);
+    } else if (unsafe) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(existsSync(lock), false, 'FIFO must not be published');
+      assert.equal(lstatSync(pending).isFIFO(), true);
+      assert.equal(child.exitCode, null, stderr);
+      const successorSocket = join('/tmp', `pi-wrk-${process.getuid()}`, `${createHash('sha256').update(resolve(dir)).digest('hex').slice(0, 32)}-${successor.token}.sock`);
+      const response = await new Promise(resolveResponse => {
+        const connection = createConnection(successorSocket);
+        const timer = setTimeout(() => { connection.destroy(); resolveResponse(null); }, 400);
+        connection.on('data', data => { clearTimeout(timer); connection.destroy(); resolveResponse(data.toString().trim()); });
+        connection.on('error', () => { clearTimeout(timer); resolveResponse(null); });
+      });
+      assert.equal(response, successor.token, 'successor must remain responsive after FIFO substitution');
+    } else {
+      await until(() => existsSync(lock) && YAML.parse(readFileSync(lock, 'utf8'))?.token === successor.token, 1500);
+      await until(() => !existsSync(pending), 1500);
+      const fifo = specialLock(dir, 'worker.next.lock');
+      const job = admitJob(dir, { ownerId: 'owner', projectRoot: dir, cwd: dir,
+        request: { runner: 'shell', prompt: '', lifetime: 'independent', options: { command: 'printf served' } } });
+      await until(() => getJob(dir, job.id).status === 'succeeded', 1500);
+      assert.equal(lstatSync(fifo).isFIFO(), true);
+    }
+    completed = true;
+  } finally {
+    let forced = false, releaseVerified = false;
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        const closed = once(child, 'close'); child.kill('SIGTERM');
+        const timer = setTimeout(() => { forced = true; child.kill('SIGKILL'); }, 2000);
+        try { await closed; } finally { clearTimeout(timer); }
+      }
+      if (completed && successor && !unsafe && !occupiedStage && !pingRace && !claimRace)
+        releaseVerified = !existsSync(lock) && !existsSync(join(dir, `worker.${successor.token}.stage`)) && lstatSync(pending).isFIFO();
+    } finally {
+      if (server?.listening) await new Promise(resolve => server.close(resolve));
+      rmSync(socket, { force: true }); rmSync(dir, { recursive: true, force: true });
+    }
+    if (completed) {
+      assert.equal(forced, false, 'successor did not stop promptly');
+      if (!unsafe && !occupiedStage && !pingRace && !claimRace) assert.equal(releaseVerified, true, 'promoted lock/stage must be released; FIFO preserved');
+    }
+  }
+}
+
+test('lifecycle promotion regular control succeeds', () => promotionFixture());
+test('lifecycle promotion FIFO refuses untrusted source', () => promotionFixture({ unsafe: true }));
+test('lifecycle promotion preserves foreign staging entry', () => promotionFixture({ occupiedStage: true }));
+test('lifecycle successor rechecks pending after incumbent ping', () => promotionFixture({ pingRace: true }));
+test('lifecycle successor rechecks pending inside serialized claim', () => promotionFixture({ claimRace: true }));
 
 async function until(predicate, timeoutMs = 500) {
   for (let n = 0; n < timeoutMs / 5; n++) {
